@@ -1,0 +1,17 @@
+{
+  "checkpoint": "checkpoints/full_l4/mini_clairic_a4",
+  "val_path": "data/processed/val.jsonl",
+  "n_val": 2500,
+  "temperature": 1.764198,
+  "cost_hallucination": 2.0,
+  "cost_false_abstain": 1.0,
+  "tau_star": 0.48,
+  "val_min_bayes_risk": 0.1684,
+  "val_abstention_f1_at_tau": 0.8775276611980161,
+  "theoretical_bayes_tau": 0.3333,
+  "val_gate_accuracy": 0.8716,
+  "val_ece_before": 0.06867360506471136,
+  "val_ece_after": 0.07827508879526293,
+  "val_brier_before": 0.10386911022503181,
+  "val_brier_after": 0.10076949963856655
+}

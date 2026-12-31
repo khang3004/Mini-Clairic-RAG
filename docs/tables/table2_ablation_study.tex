@@ -1,0 +1,16 @@
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lcccccccc}
+\toprule
+Variant & F1 & Abs-F1 & F-Hall\% & ECE & $\rho$ & Cov80\% & Tok & p50(ms) \\
+\midrule
+A4 (Full) & 78.6 & \textbf{86.4} & \textbf{8.2} & 0.087 & \textbf{0.303} & \textbf{80.3} & \textbf{22.6} & \textbf{227.2} \\
+A4a (No Temp) & \textbf{78.7} & 86.4 & 8.8 & \textbf{0.078} & \textbf{0.303} & \textbf{80.3} & 22.9 & 228.6 \\
+A4b (No Early-Exit) & 78.6 & \textbf{86.4} & \textbf{8.2} & 0.087 & \textbf{0.303} & \textbf{80.3} & 50.3 & 5488.0 \\
+\bottomrule
+\end{tabular}
+\caption{Ablation study on Mini-Clairic components (bold = best).}
+\label{tab:ablation}
+\end{table}

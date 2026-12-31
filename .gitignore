@@ -12,8 +12,8 @@ __pycache__/
 data/raw/
 data/processed/
 checkpoints/
-results/
-results_full_colab/
+/results/
+/results_full_colab/
 *.pt
 *.pth
 *.bin
