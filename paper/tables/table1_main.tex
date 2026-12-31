@@ -1,0 +1,21 @@
+\begin{table*}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.6pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+\textbf{System} & \textbf{EM} & \textbf{F1} & \textbf{Abs-F1} & \textbf{Valid\%} & \textbf{F-Hall\%}\,$\downarrow$ & \textbf{Ground\%} & \textbf{ECE}\,$\downarrow$ & \textbf{Brier}\,$\downarrow$ & \textbf{p50 (ms)}\,$\downarrow$ & \textbf{Tok} \\
+\midrule
+A1 \textsc{DeBERTa-v3-base} (184M) & 69.2 & 76.3 & 83.4 & \textbf{100.0} & 19.0 & \textbf{100.0} & 0.123 & 0.140 & \textbf{82.6} & 0.0 \\
+A2 \textsc{Qwen3-4B} Unconstrained & 28.6 & 37.1 & 33.5 & 76.2 & 75.3 & 78.7 & -- & -- & 3,927.8 & 112.1 \\
+A3 \textsc{Qwen3-4B} + Naive XGrammar & 16.8 & 25.9 & 0.0 & \textbf{100.0} & 100.0 & 67.4 & -- & -- & 3,522.7 & 60.7 \\
+A5 \textsc{Clairic-Flash} (9B, Zero-Shot) & 36.4 & 43.6 & 8.1 & 99.9 & 95.8 & 88.9 & 0.465 & 0.447 & 2,010.1 & \textbf{14.6} \\
+\midrule
+\textbf{A4 \textsc{Mini-Clairic} (4B LoRA, Ours)} & \textbf{72.1} & \textbf{78.6} & \textbf{86.4} & \textbf{100.0} & \textbf{8.2} & 88.2 & \textbf{0.087} & \textbf{0.110} & 227.2 & 22.6 \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Main benchmark on the frozen leak-free test split ($n{=}2{,}500$; 1,250 positive, 750 semantic traps, 500 retrieval misses) on an NVIDIA L4 GPU. Bold indicates best performance per column (Mean Tok bolded among generative models). Naive XGrammar (A3) guarantees valid JSON yet forces 100.0\% hallucination; even 2.25$\times$ larger \textsc{Clairic-Flash} (A5) hallucinates on 95.8\% of unanswerable queries zero-shot. \textsc{Mini-Clairic} (A4) cuts Forced Hallucination 11.7$\times$ vs.\ A5 and 2.3$\times$ vs.\ A1 while achieving the best F1, Abs-F1, ECE, and Brier.}
+\label{tab:main}
+\end{table*}

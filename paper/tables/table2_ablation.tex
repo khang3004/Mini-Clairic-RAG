@@ -1,0 +1,21 @@
+\begin{table*}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrr|lrrrrrr@{}}
+\toprule
+\multicolumn{5}{c|}{\textbf{(a) Per-Bucket Breakdown ($n{=}2{,}500$)}} & \multicolumn{7}{c}{\textbf{(b) \textsc{Mini-Clairic} Ablation Study}} \\
+\textbf{System} & \textbf{Pos.\ F1} & \textbf{Sem.\ H\%}\,$\downarrow$ & \textbf{Miss H\%}\,$\downarrow$ & \textbf{Exit\%} & \textbf{Variant} & \textbf{F1} & \textbf{F-Hall\%}\,$\downarrow$ & \textbf{Brier}\,$\downarrow$ & \textbf{Cov@80} & \textbf{Tok} & \textbf{p50 (ms)} \\
+\midrule
+A1 \textsc{DeBERTa} & 71.7 & 26.8 & 7.4 & 47.0 & \textbf{A4 (Full)} & 78.6 & \textbf{8.2} & \textbf{0.110} & \textbf{80.3\%} & \textbf{22.6} & \textbf{227.2} \\
+A2 Uncon. & 49.6 & 76.0 & 74.2 & 0.0 & A4a (No Temp.) & \textbf{78.7} & 8.8 & 0.115 & 80.3\% & 22.9 & 228.6 \\
+A3 XGram. & 51.8 & 100.0 & 100.0 & 0.0 & A4b (No Exit) & 78.6 & \textbf{8.2} & \textbf{0.110} & 80.3\% & 50.3 & 5,488.0 \\
+A5 \textsc{Clairic} & \textbf{82.9} & 96.8 & 94.2 & 0.0 & \multicolumn{7}{l}{\footnotesize \emph{Early-Exit saves 55.2\% decode tokens \& yields 24.2$\times$ p50 speedup.}} \\
+\textbf{A4 (Ours)} & 65.5 & \textbf{9.9} & \textbf{5.8} & \textbf{56.2} & \multicolumn{7}{l}{\footnotesize \emph{A4 HL-Gauss chunk grading: nDCG@3 = 0.767, Spearman $\rho$ = 0.303.}} \\
+\bottomrule
+\end{tabular}%
+}
+\caption{\textbf{(a)} Breakdown across \texttt{positive} ($n{=}1{,}250$), \texttt{unanswerable\_semantic} ($n{=}750$), and \texttt{retrieval\_miss} ($n{=}500$) regimes. \textbf{(b)} Ablations isolating post-hoc Temperature Scaling + Bayes thresholding (A4a: $T{=}1.0,\tau{=}0.5$) and True Early-Exit KV-cache gating (A4b: decode every query, then post-filter).}
+\label{tab:buckets_ablation}
+\end{table*}

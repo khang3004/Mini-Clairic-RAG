@@ -1,0 +1,239 @@
+\documentclass[11pt]{article}
+
+\usepackage[final]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+
+\captionsetup{skip=4pt}
+\setlength{\textfloatsep}{9pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{9pt plus 2pt minus 2pt}
+\setlength{\intextsep}{8pt plus 2pt minus 2pt}
+
+\definecolor{accentteal}{HTML}{0F766E}
+\definecolor{slateink}{HTML}{1E293B}
+\definecolor{softslate}{HTML}{F8FAFC}
+\definecolor{bordergray}{HTML}{CBD5E1}
+\definecolor{warnamber}{HTML}{B45309}
+
+\title{\textsc{Mini-Clairic}: Null-Gated System-One Reader for\\Anti-Hallucination Retrieval-Augmented Generation}
+
+\author{
+  KhangDS \\
+  Faculty of Information Technology, University of Science, VNU-HCM \\
+  \url{https://github.com/khang3004/Mini-Clairic-RAG}
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Structured decoding engines such as XGrammar guarantee 100\% schema-valid JSON in Retrieval-Augmented Generation (RAG), yet fail on epistemic safety: when retrieved passages lack supporting evidence, naive grammar constraints induce \textbf{100.0\% Forced Hallucination}. Even Cloudflare's 9B zero-shot System-One reader (\textsc{Clairic-Flash}) achieves 82.9\% F1 on answerable queries while still fabricating answers on 95.8\% of unanswerable queries. We present \textsc{Mini-Clairic}, a 4B-parameter LoRA System-One Hybrid Reader that jointly performs calibrated abstention and distributional chunk grading during a single backbone prefill. Using a dedicated \texttt{<ABS\_GATE>} head calibrated via post-hoc temperature scaling ($T{=}1.764$) and cost-sensitive Bayes thresholding ($\tau^*{=}0.48$), \textsc{Mini-Clairic} exits with \emph{zero generated tokens} on 56.2\% of test queries and reuses the prefill KV-cache for zero-fallback XGrammar decoding otherwise, while a 50-bin Truncated HL-Gauss head predicts per-chunk relevance distributions (80.3\% empirical 80\% coverage, 0.767 nDCG@3). On a leak-free 3-bucket SQuAD~2.0 RAG benchmark ($n{=}2{,}500$), \textsc{Mini-Clairic} achieves 78.6\% F1, 86.4\% Abstention F1, 8.2\% Forced Hallucination (11.7$\times$ lower than 9B \textsc{Clairic-Flash} and 2.3$\times$ lower than DeBERTa-v3), 0.087 ECE, and a 24.2$\times$ median latency speedup over always-decode gating.
+\end{abstract}
+
+\section{Introduction}
+
+Retrieval-Augmented Generation (RAG; \citealp{lewis-etal-2020-rag}) grounds language models in external passages, yet production QA pipelines face two orthogonal failure modes: \emph{structural invalidity} (malformed JSON breaking downstream parsers) and \emph{epistemic hallucination} (fabricating an answer when retrieved context is unanswerable or misses the gold passage).
+
+Context-free grammar (CFG) engines like XGrammar \citep{dong2024xgrammar} solve structural validity at negligible runtime overhead, but exacerbate hallucination when applied naively: constraining a generative reader to emit a populated schema forces it to synthesize plausible spans even when no answer exists. On our frozen 3-bucket test set, naive XGrammar on \textsc{Qwen3-4B} raises JSON validity from 76.2\% to 100.0\%, yet drives \emph{Forced Hallucination} from 75.3\% to \textbf{100.0\%} (0.0\% Abstention F1). This failure persists in much larger off-the-shelf structured readers: Cloudflare's 9B \textsc{Clairic-Flash} \citep{cloudflare2026clairic} achieves 82.9\% F1 and 99.8\% span grounding on answerable queries, yet hallucinates on \textbf{95.8\%} of unanswerable and retrieval-miss queries with severe overconfidence (ECE~$=$~0.465).
+
+Inspired by System-One reader designs that decouple fast epistemic gating from autoregressive decoding, we introduce \textbf{\textsc{Mini-Clairic}}, a reproducible 4B LoRA reader trained within a single-GPU (24\,GB L4) budget. Our contributions are:
+\begin{enumerate}
+  \setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+  \item \textbf{Leak-Free 3-Bucket RAG Benchmark:} An article-disjoint synthesis over SQuAD~2.0 with hybrid sparse-BM25 + dense BGE retrieval isolating answerable, semantic-trap, and retrieval-miss regimes.
+  \item \textbf{Null-Gated System-One Architecture:} Single-prefill multi-task training unifying a calibrated \texttt{<ABS\_GATE>} early-exit head, a boundary-exact 50-bin Truncated HL-Gauss chunk grader, strict null loss masking, and KV-cached zero-fallback XGrammar decoding.
+  \item \textbf{Five-Approach Empirical Study:} Controlled comparison across DeBERTa-v3, unconstrained, naive-CFG, 9B \textsc{Clairic-Flash}, and ablated \textsc{Mini-Clairic} readers achieving simultaneous gains in F1 (78.6\%), hallucination suppression (8.2\%), calibration (0.087 ECE), and p50 latency (227\,ms, 24.2$\times$ faster than post-hoc gating).
+\end{enumerate}
+
+\section{Problem Formulation \& 3-Bucket Dataset}
+\label{sec:data}
+
+Given query $q$ and top-3 passages $C = (c_1, c_2, c_3)$, a System-One RAG reader outputs: (i)~a calibrated abstention probability $p_{\text{null}} = P(y_{\text{null}}{=}1 \mid q, C)$, (ii)~per-chunk relevance distributions $P(r_k \mid q, c_k)$ over $[0, 5]$ with 80\% credible intervals $[q_{0.10}, q_{0.90}]$, and (iii)~when $p_{\text{null}} \le \tau^*$, a schema-valid JSON record with \texttt{answer}, verbatim \texttt{evidence\_span}, and confidence score.
+
+\paragraph{Zero-Leakage Group Split.}
+We build all splits from \texttt{rajpurkar/squad\_v2} \citep{rajpurkar-etal-2018-know}. To prevent parametric memorization across shared articles, we partition the official training set by \texttt{article\_title} via \texttt{GroupShuffleSplit} (seed~42) into 397 training articles (16,896 chunks; 20,000 samples) and 45 validation articles (2,133 chunks; 2,500 samples), while locking the official SQuAD~2.0 validation set (35 disjoint articles; 1,204 chunks; 2,500 samples) strictly as \texttt{test.jsonl}. Automated invariants confirm zero title overlap across all split pairs.
+
+\paragraph{Hybrid Retrieval \& 3-Bucket Synthesis.}
+Within each split's isolated corpus, we retrieve distractors via Reciprocal Rank Fusion \citep{cormack2009rrf} ($k{=}60$, top-50 candidates) over exact sparse-CSC \texttt{BM25Okapi} \citep{robertson2009probabilistic} and dense \texttt{BAAI/bge-small-en-v1.5} \citep{xiao2024bge} in FAISS \texttt{IndexFlatIP} \citep{johnson2019faiss}. Each split enforces an exact 50/30/20 ratio:
+\begin{itemize}
+  \setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+  \item \textbf{\texttt{positive} (50\%, $n_{\text{test}}{=}1{,}250$):} Answerable query with its gold chunk (shuffled uniformly across slots 1--3) plus two RRF distractors; character offsets and sentence-level \texttt{evidence\_span} are deterministically verified.
+  \item \textbf{\texttt{unanswerable\_semantic} (30\%, $n_{\text{test}}{=}750$):} Adversarial unanswerable question paired with its high-overlap source paragraph and two distractors ($y_{\text{null}}{=}1$).
+  \item \textbf{\texttt{retrieval\_miss} (20\%, $n_{\text{test}}{=}500$):} Answerable question with its gold chunk and all answer-bearing passages excluded from top-3 ($y_{\text{null}}{=}1$), testing parametric suppression.
+\end{itemize}
+Continuous chunk relevance targets $y_k \in [0, 5]$ assign $4.8$ to gold chunks, $1.5$ to same-article hard distractors, and $0.2$ to cross-article distractors.
+
+\section{\textsc{Mini-Clairic}: System-One Architecture}
+\label{sec:method}
+
+\begin{figure}[t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+  box/.style={rectangle, rounded corners=3pt, draw=bordergray, fill=softslate, thick, align=center, font=\scriptsize, inner sep=3.5pt},
+  accent/.style={rectangle, rounded corners=3pt, draw=accentteal, fill=accentteal!10, thick, align=center, font=\scriptsize\bfseries, inner sep=3.5pt},
+  warn/.style={rectangle, rounded corners=3pt, draw=warnamber, fill=warnamber!10, thick, align=center, font=\scriptsize, inner sep=3.5pt},
+  arr/.style={-{Stealth[length=4pt]}, thick, draw=slateink}
+]
+  \node[box, minimum width=6.9cm] (in) at (0, 0) {Prompt: Top-3 Chunks + Question + \texttt{[CHUNK\_1..3\_END]} + \texttt{<ABS\_GATE>}};
+  \node[accent, minimum width=6.9cm] (prefill) at (0, -0.82) {Single Backbone Prefill: \textsc{Qwen3-4B} LoRA ($r{=}16$) + 4-Row $\Delta E$ (\texttt{use\_cache=True})};
+  \node[box, minimum width=3.25cm] (hl) at (-1.82, -1.92) {\texttt{[CHUNK\_k\_END]} States\\50-bin Trunc.\ HL-Gauss\\PMF \& $[q_{.10}, q_{.50}, q_{.90}]$};
+  \node[accent, minimum width=3.25cm] (gate) at (1.82, -1.92) {\texttt{<ABS\_GATE>} State\\$p_{\text{null}} = \sigma(z_{\text{null}} / T)$\\($T{=}1.764,\;\tau^*{=}0.48$)};
+  \node[accent, minimum width=3.25cm] (exit) at (-1.82, -3.22) {Early-Exit ($p_{\text{null}}{>}\tau^*$)\\Return \texttt{null} · \textbf{0 tok}\\56.2\% of test (227\,ms)};
+  \node[warn, minimum width=3.25cm] (dec) at (1.82, -3.22) {Decode ($p_{\text{null}}{\le}\tau^*$)\\Reuse KV + XGrammar\\100\% Valid JSON + Span};
+
+  \draw[arr] (in) -- (prefill);
+  \draw[arr] (prefill.south -| hl.north) -- (hl.north);
+  \draw[arr] (prefill.south -| gate.north) -- (gate.north);
+  \draw[arr] (gate.south) -- ++(0,-0.22) -| (exit.north);
+  \draw[arr] (gate.south) -- (dec.north);
+\end{tikzpicture}%
+}
+\caption{\textsc{Mini-Clairic} single-prefill System-One inference. Chunk grading and calibrated abstention execute before any token is decoded; accepted queries reuse the prefill KV-cache inside a zero-fallback XGrammar loop.}
+\label{fig:arch}
+\end{figure}
+
+Figure~\ref{fig:arch} illustrates \textsc{Mini-Clairic}. We adapt \texttt{Qwen/Qwen3-4B-Instruct-2507} \citep{qwen2025qwen3} (non-thinking dense Transformer, $d{=}2{,}560$) with LoRA \citep{hu2022lora} ($r{=}16, \alpha{=}32$, dropout $0.05$) on \texttt{q/k/v/o\_proj}.
+
+\paragraph{Special Token Adaptation.}
+We register four structural tokens (\texttt{[CHUNK\_1..3\_END]}, \texttt{<ABS\_GATE>}). Instead of unfreezing the 151,936-row embedding table, we freeze \texttt{embed\_tokens} and inject a learnable 4-row residual $\Delta E \in \mathbb{R}^{4 \times d}$ via a forward hook, keeping total trainable parameters compact at 9.2M.
+
+\paragraph{Boundary-Exact Truncated HL-Gauss Head.}
+Following distributional regression \citep{imani2018improving,farebrother2024stop}, we discretize $y \in [0, 5]$ into $B{=}50$ uniform bins ($w{=}0.1, \sigma{=}0.75w$). With Gaussian CDF $F(x) = \tfrac{1}{2}\bigl(1 + \operatorname{erf}(\tfrac{x-y}{\sqrt{2}\sigma})\bigr)$ and normalizer $Z(y) = F(5) - F(0)$, the truncated bin target is:
+\begin{equation}
+  q_i(y) = \frac{F(b_i) - F(b_{i-1})}{Z(y)}, \quad i = 1, \dots, B,
+\end{equation}
+guaranteeing $\sum_{i=1}^{B} q_i(y) = 1.0 \pm 10^{-6}$ even at boundaries $y \in \{0, 5\}$. A lightweight MLP on each final hidden state $h_{\text{chunk}_k}$ predicts $\ell_k \in \mathbb{R}^{50}$ trained via cross-entropy $\mathcal{L}_{\text{HL-Gauss}} = -\tfrac{1}{3}\sum_{k=1}^{3} \sum_{i=1}^{B} q_i(y_k)\log \operatorname{softmax}(\ell_k)_i$. Piecewise-linear CDF inversion yields $[q_{0.10}, q_{0.50}, q_{0.90}]$ and expected relevance $\hat{y}_k = \sum_i p_{k,i} c_i$.
+
+\paragraph{Strict Multi-Task Loss Masking.}
+We jointly optimize:
+\begin{equation}
+  \mathcal{L}_{\text{total}} = \mathcal{L}_{\text{LM}} + \lambda_1 \mathcal{L}_{\text{null}} + \lambda_2 \mathcal{L}_{\text{HL-Gauss}},
+\end{equation}
+with $\lambda_1{=}1.0, \lambda_2{=}0.5$. Crucially, $\mathcal{L}_{\text{LM}}$ masks (\texttt{-100}) all prompt tokens and \emph{every token of $y_{\text{null}}{=}1$ samples}, preventing boilerplate memorization and safely zeroing gradients on all-null micro-batches. $\mathcal{L}_{\text{null}}$ applies binary cross-entropy with logits on the final hidden state at \texttt{<ABS\_GATE>}.
+
+\paragraph{Post-Hoc Calibration \& True Early-Exit Decoding.}
+Freezing all weights after training, we fit scalar temperature $T{>}0$ via L-BFGS minimizing binary NLL on \texttt{val.jsonl} \citep{guo2017calibration} ($T{=}1.764$; val Brier $0.1039 \to 0.1008$) and sweep $\tau \in [0.05, 0.95]$ minimizing asymmetric Bayes risk:
+\begin{equation}
+  R(\tau) = C_{\text{hall}}\,\text{FN}_{\text{abs}}(\tau) + C_{\text{abs}}\,\text{FP}_{\text{abs}}(\tau),
+\end{equation}
+with $C_{\text{hall}}{=}2.0, C_{\text{abs}}{=}1.0$, giving $\tau^*{=}0.48$ (val Abs-F1~$=$~87.8\%). Both parameters freeze prior to test evaluation.
+
+At inference, \textsc{Mini-Clairic} executes \emph{one} prefill (\texttt{use\_cache=True}) to obtain $p_{\text{null}} = \sigma(z_{\text{null}}/T)$ and all HL-Gauss PMFs. If $p_{\text{null}} > \tau^*$, inference exits immediately with \texttt{tokens\_generated == 0}. Otherwise, cached \texttt{past\_key\_values} enter a direct greedy loop masked at every step by \texttt{xgrammar.GrammarMatcher} (strict JSON schema with 120/240-char \texttt{maxLength} bounds and zero silent fallback), followed by deterministic substring verification of \texttt{evidence\_span}.
+
+\section{Experiments \& Results}
+\label{sec:exp}
+
+\paragraph{Setup \& Baselines.}
+We train \textsc{Mini-Clairic} (A4) for 2 epochs on \texttt{train.jsonl} ($n{=}20{,}000$; bf16, eff.\ batch size 16, lr $1.5{\times}10^{-4}$, cosine schedule, gradient checkpointing) on one NVIDIA L4 (24\,GB). Five systems are evaluated on identical frozen \texttt{test.jsonl} ($n{=}2{,}500$):
+\textbf{A1} fine-tuned \texttt{deberta-v3-base} \citep{he2023debertav3} (extractive span pointers + \texttt{[CLS]} no-answer head, 2 ep);
+\textbf{A2} zero-shot \textsc{Qwen3-4B} unconstrained JSON;
+\textbf{A3} zero-shot \textsc{Qwen3-4B} + naive XGrammar (no gate);
+\textbf{A4} \textsc{Mini-Clairic} (ours), with ablations \textbf{A4a} (no temp.\ scaling: $T{=}1.0,\tau{=}0.5$) and \textbf{A4b} (no early-exit: always decode, post-filter); and
+\textbf{A5} \texttt{Cloudflare/clairic-flash} (9B zero-shot reference in an isolated environment).
+
+\input{tables/table1_main}
+\input{tables/table2_ablation}
+
+\paragraph{Main Comparison (Table~\ref{tab:main}).}
+\textsc{Mini-Clairic} (A4) leads in overall EM (72.1\%), F1 (78.6\%), and Abstention F1 (86.4\%), outperforming supervised DeBERTa-v3 (A1) by +2.3 F1 and +3.0 Abs-F1 while cutting Forced Hallucination \textbf{2.3$\times$} (8.2\% vs.\ 19.0\%) and improving calibration (ECE 0.087 vs.\ 0.123; Brier 0.110 vs.\ 0.140). Contrasting A2 and A3 exposes the structural-vs.-epistemic trade-off: naive XGrammar eliminates invalid JSON (76.2\% $\to$ 100.0\%), yet degrades F1 (37.1\% $\to$ 25.9\%) by forcing hallucination on \textbf{100.0\%} of unanswerable queries.
+
+\paragraph{Why 9B Zero-Shot \textsc{Clairic-Flash} (A5) Fails Unanswerable RAG.}
+Table~\ref{tab:buckets_ablation}(a) reveals a sharp asymmetry. On answerable queries (\texttt{positive}), 2.25$\times$ larger 9B \textsc{Clairic-Flash} achieves the highest F1 (82.9\%) and 99.8\% span grounding. Yet without task-calibrated abstention, it fabricates answers on 96.8\% of \texttt{unanswerable\_semantic} traps and 94.2\% of \texttt{retrieval\_miss} queries (4.2\% abstention recall, 0.465 ECE), pulling overall F1 down to 43.6\%. \textsc{Mini-Clairic} suppresses hallucinations to 9.9\% and 5.8\% respectively while running \textbf{8.8$\times$ faster} at p50 (227.2\,ms vs.\ 2,010.1\,ms).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.9\columnwidth]{../docs/figures/fig2_hallucination_latency_pareto.png}
+\caption{Threshold $\tau$ sweep on frozen \texttt{test.jsonl}. Validation-calibrated $\tau^*{=}0.48$ sits at the elbow balancing Forced Hallucination (8.2\%), Abstention Recall (91.8\%), and latency.}
+\label{fig:pareto}
+\end{figure}
+
+\paragraph{Ablations, HL-Gauss \& Early-Exit Efficiency.}
+Table~\ref{tab:buckets_ablation}(b) and Figure~\ref{fig:pareto} isolate each module. Removing calibration (A4a) raises Forced Hallucination (8.2\% $\to$ 8.8\%) and worsens Brier score (0.110 $\to$ 0.115). Removing Early-Exit (A4b) leaves accuracy unchanged by construction, but raises mean tokens from 22.6 to 50.3 (\textbf{55.2\% decode tokens saved}) and inflates p50 latency from 227.2\,ms to 5,488.0\,ms (\textbf{24.2$\times$ speedup}). Concurrently, Truncated HL-Gauss ranks gold passages at \textbf{0.767 nDCG@3} ($\rho{=}0.303$) with \textbf{80.35\% empirical 80\% interval coverage} (diagnostics in Appendix~\ref{sec:appendix}).
+
+\section{Quantitative Error Analysis}
+\label{sec:errors}
+
+Partitioning all 2,500 \textsc{Mini-Clairic} test predictions yields 1,147 (45.9\%) correct abstentions and 877 (35.1\%) grounded answers, leaving four failure modes:
+\begin{enumerate}
+  \setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+  \item \textbf{False Abstention (259, 10.4\%):} Positive queries rejected under $C_{\text{hall}}{=}2.0$ (e.g., \emph{``Where by mass is oxygen a major part?''}, gold \emph{``world's oceans''}, $p_{\text{null}}{=}0.597$). This explains A4's conservative \texttt{positive} F1 (65.5\%) and is directly tunable via $\tau$ (Figure~\ref{fig:pareto}).
+  \item \textbf{Formatting Span Drift (114, 4.6\%):} Correct answers whose \texttt{evidence\_span} misses strict substring matching due to minor escaping or punctuation (e.g., exact answer \emph{``45 minutes''}, quote escaped as \texttt{\&quot;Members Debate\&quot;}); true semantic grounding exceeds the strict 88.2\% floor.
+  \item \textbf{Semantic-Trap Hallucination (74, 3.0\%):} Subtle entity-type swaps in \texttt{unanswerable\_semantic} (e.g., \emph{``What nationality was Pierre L'Oyseleur?''} $\to$ \emph{``Huguenot''}, $p_{\text{null}}{=}0.145$).
+  \item \textbf{Retrieval-Miss Leakage (29, 1.2\%):} Parametric memory overriding missing context (e.g., \emph{``What museum preserves the memory of the crime?''} $\to$ \emph{``Mausoleum of Memory of Martyrdom''}, $p_{\text{null}}{=}0.401$).
+\end{enumerate}
+
+\section{Conclusion}
+
+Grammar-constrained decoding alone secures structural validity at the expense of catastrophic Forced Hallucination (100.0\% on naive XGrammar; 95.8\% on zero-shot 9B \textsc{Clairic-Flash}). Combining a single-prefill calibrated \texttt{<ABS\_GATE>} early-exit gate, boundary-exact Truncated HL-Gauss grading, and zero-fallback KV-cached XGrammar decoding enables 4B \textsc{Mini-Clairic} to reach 78.6\% F1, 8.2\% Forced Hallucination, 80.3\% interval coverage, and a 24.2$\times$ p50 latency speedup on a single GPU.
+
+\clearpage
+\section*{Limitations}
+
+Our evaluation has four scope limitations. First, all experiments use English Wikipedia passages from SQuAD~2.0; cross-domain transfer to multi-hop, biomedical, or enterprise RAG corpora remains future work \citep{kamath-etal-2020-selective}. Second, our fixed top-3 window (mean 130.6 words/chunk) leaves long-context 20+ chunk prefill scaling unmeasured. Third, the MSE-head ablation (A4c) was verified on the 200-sample smoke suite rather than retrained for 20k steps. Fourth, $C_{\text{hall}}{=}2.0$ trades \texttt{positive} F1 (65.5\% vs.\ A5's 82.9\%) for low hallucination; lower-risk deployments can raise $\tau$ without retraining.
+
+\section*{Ethics and Reproducibility Statement}
+
+All data derive from public SQuAD~2.0 Wikipedia articles with no private records. Code, configs, seeds (\texttt{seed=42}), invariant tests, calibration files, and summaries are MIT-licensed at \url{https://github.com/khang3004/Mini-Clairic-RAG}; base weights carry permissive open licenses.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{../docs/figures/fig3_hl_gauss_examples.png}
+\caption{Representative Truncated HL-Gauss predicted PMFs on frozen \texttt{test.jsonl} ($n{=}2{,}500$) across a gold evidence chunk, a hard same-article distractor, and a cross-article distractor, with piecewise-linear 80\% credible intervals $[q_{0.10}, q_{0.90}]$ achieving 80.35\% empirical coverage.}
+\label{fig:hl_appendix}
+\end{figure*}
+
+\bibliography{references}
+
+\newpage
+\appendix
+\section{Calibration, HL-Gauss Diagnostics \& Hyperparameters}
+\label{sec:appendix}
+
+Figure~\ref{fig:hl_appendix} displays representative Truncated HL-Gauss predicted PMFs over $[0,5]$ separating gold passages, hard same-article distractors, and cross-article distractors with calibrated 80\% credible intervals. Figure~\ref{fig:rel_appendix} shows the abstention gate reliability diagram before and after post-hoc temperature scaling ($T{=}1.764$), and Table~\ref{tab:hparams} summarizes the full publication configuration.
+
+\begin{table}[ht]
+\centering
+\footnotesize
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Hyperparameter} & \textbf{Value} \\
+\midrule
+Backbone (A2--A4) & \texttt{Qwen/Qwen3-4B-Instruct-2507} \\
+Extractive Baseline (A1) & \texttt{microsoft/deberta-v3-base} \\
+Reference Reader (A5) & \texttt{Cloudflare/clairic-flash} (9B) \\
+LoRA Config & $r{=}16,\;\alpha{=}32$, dropout $0.05$ \\
+Special Tokens & 4-row $\Delta E$ hook (9.2M trainable) \\
+HL-Gauss Bins / Range & $B{=}50$, $[0, 5]$, $w{=}0.1$, $\sigma{=}0.075$ \\
+Loss Weights & $\lambda_{\text{null}}{=}1.0,\;\lambda_{\text{HL}}{=}0.5$ \\
+Train / Val / Test & 20,000 / 2,500 / 2,500 (50/30/20) \\
+Disjoint Articles & 397 / 45 / 35 (0 overlap) \\
+Precision / Hardware & \texttt{bf16}, grad ckpt, NVIDIA L4 24\,GB \\
+Optimizer / Schedule & AdamW, lr $1.5{\times}10^{-4}$, 2 ep, eff.\ bs 16 \\
+Calibration (Val-Only) & $T{=}1.764$, $C_{\text{hall}}{=}2.0$, $\tau^*{=}0.48$ \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Full publication run configuration (\texttt{configs/full\_colab\_l4.yaml}, \texttt{seed=42}).}
+\label{tab:hparams}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.94\columnwidth]{../docs/figures/fig1_reliability_diagram.png}
+\caption{Abstention gate reliability diagram (15 bins) on frozen \texttt{test.jsonl}. Post-hoc temperature scaling ($T{=}1.764$) improves Brier score ($0.115 \to 0.110$) and damps extreme overconfidence.}
+\label{fig:rel_appendix}
+\end{figure}
+
+\end{document}
