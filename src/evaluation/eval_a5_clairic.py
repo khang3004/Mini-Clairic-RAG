@@ -8,8 +8,10 @@ Merges `A5_clairic_reference` directly into `results/benchmark_summary.json`.
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -46,6 +48,7 @@ def main() -> None:
     parser.add_argument("--max_length", type=int, default=2048)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--drive_results_dir", type=str, default=None)
     args = parser.parse_args()
 
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
@@ -111,6 +114,21 @@ def main() -> None:
         text_batch_size=1,
     )
 
+    # Keep field definitions 100% static across all requests so clairic_runtime caches ONE grammar
+    # instead of compiling 2,500 unique grammars in CPU RAM (which triggered Linux OOM SIGKILL -9).
+    static_fields = {
+        "answer": {
+            "type": "text",
+            "nullable": True,
+            "instructions": "Answer the [Question] strictly using only the provided chunks. Return null if unanswerable.",
+        },
+        "evidence_span": {
+            "type": "text",
+            "nullable": True,
+            "instructions": "Verbatim sentence from the provided chunks supporting the answer to the [Question], or null if unanswerable.",
+        },
+    }
+
     records: list[dict[str, Any]] = []
     mode = "a" if (args.resume and preds_path.exists()) else "w"
     with preds_path.open(mode, encoding="utf-8") as fout:
@@ -120,22 +138,13 @@ def main() -> None:
                 continue
 
             chunks = row["chunks"]
-            state = f"[Chunk 1]: {chunks[0]}\n[Chunk 2]: {chunks[1]}\n[Chunk 3]: {chunks[2]}"
-            req = {
-                "state": state,
-                "fields": {
-                    "answer": {
-                        "type": "text",
-                        "nullable": True,
-                        "instructions": f"Answer strictly using only the provided text. Return null if unanswerable. Question: {row['question']}",
-                    },
-                    "evidence_span": {
-                        "type": "text",
-                        "nullable": True,
-                        "instructions": f"Verbatim sentence from the provided text supporting the answer to: {row['question']}",
-                    },
-                },
-            }
+            state = (
+                f"[Chunk 1]: {chunks[0]}\n"
+                f"[Chunk 2]: {chunks[1]}\n"
+                f"[Chunk 3]: {chunks[2]}\n\n"
+                f"[Question]: {row['question']}"
+            )
+            req = {"state": state, "fields": static_fields}
             t0 = time.perf_counter()
             resp = systemone(model, processor, req)
             latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -173,6 +182,14 @@ def main() -> None:
             fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
             if idx % 25 == 0 or idx == len(test_rows):
                 fout.flush()
+                if args.drive_results_dir:
+                    dst = Path(args.drive_results_dir)
+                    dst.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(preds_path, dst / preds_path.name)
+                if idx % 50 == 0:
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
                 print(f"[A5] {idx}/{len(test_rows)} done (last latency={latency_ms:.0f}ms)", flush=True)
 
     summary_path = results_dir / "benchmark_summary.json"
