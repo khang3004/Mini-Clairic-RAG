@@ -4,14 +4,15 @@ A reproducible 4B-parameter System-One Hybrid Reader that grades retrieved passa
 
 ![Mini-Clairic Benchmark Overview](docs/figures/hero_benchmark.png)
 
-| Headline Metric (Frozen Test, `n = 2,500`) | Mini-Clairic (A4, 4B LoRA) | DeBERTa-v3 (A1) | Naive XGrammar (A3) | Delta vs. Best Baseline |
-|---|---:|---:|---:|---:|
-| Overall F1 | **78.6%** | 76.3% | 25.9% | +2.3 pts vs. A1 |
-| Abstention F1 | **86.4%** | 83.4% | 0.0% | +3.0 pts vs. A1 |
-| Forced Hallucination Rate (lower is better) | **8.2%** | 19.0% | 100.0% | 2.3× lower vs. A1 / 12.2× lower vs. A3 |
-| JSON Syntax Validity | **100.0%** | 100.0% | 100.0% | Matches hard CFG guarantee |
-| Empirical 80% Interval Coverage (HL-Gauss) | **80.3%** | — | — | +0.3 pts from 80.0% target |
-| Median Latency p50 (vs. A4b No Early-Exit) | **227 ms** | 83 ms | 3,523 ms | **24.2× faster** (`-55.2%` decode tokens) |
+| Headline Metric (Frozen Test, `n = 2,500`) | Mini-Clairic (A4, 4B LoRA) | DeBERTa-v3 (A1) | Naive XGrammar (A3) | Clairic-Flash (A5, 9B) | Delta (A4 vs. A5 / Best) |
+|---|---:|---:|---:|---:|---:|
+| Overall F1 | **78.6%** | 76.3% | 25.9% | 43.6% | +35.0 pts vs. A5 / +2.3 vs. A1 |
+| Abstention F1 | **86.4%** | 83.4% | 0.0% | 8.1% | +78.3 pts vs. A5 / +3.0 vs. A1 |
+| Forced Hallucination Rate (lower is better) | **8.2%** | 19.0% | 100.0% | 95.8% | **11.7× lower** vs. A5 / 2.3× vs. A1 |
+| JSON Syntax Validity | **100.0%** | 100.0% | 100.0% | 99.9% | Hard CFG guarantee |
+| Calibration ECE (lower is better) | **0.087** | 0.123 | — | 0.465 | **5.3× lower** vs. A5 |
+| Empirical 80% Interval Coverage (HL-Gauss) | **80.3%** | — | — | — | +0.3 pts from 80.0% target |
+| Median Latency p50 | **227 ms** | 83 ms | 3,523 ms | 2,010 ms | **8.8× faster** vs. A5 / **24.2×** vs. A4b |
 
 ---
 
@@ -66,7 +67,10 @@ Every invariant is enforced by unit tests (`tests/test_math_invariants.py`) and 
 | **A1** `DeBERTa-v3-base` (Extractive) | 69.2 | 76.3 | 83.4 | 100.0 | 19.0 | 100.0 | 0.123 | 0.140 | **82.6** | 0.0 |
 | **A2** `Qwen3-4B` Unconstrained RAG | 28.6 | 37.1 | 33.5 | 76.2 | 75.3 | 78.7 | — | — | 3,927.8 | 112.1 |
 | **A3** `Qwen3-4B` + Naive XGrammar | 16.8 | 25.9 | 0.0 | 100.0 | 100.0 | 67.4 | — | — | 3,522.7 | 60.7 |
-| **A4** **Mini-Clairic (Ours)** | **72.1** | **78.6** | **86.4** | **100.0** | **8.2** | 88.2 | **0.087** | **0.110** | 227.2 | **22.6** |
+| **A4** **Mini-Clairic (Ours, 4B LoRA)** | **72.1** | **78.6** | **86.4** | **100.0** | **8.2** | 88.2 | **0.087** | **0.110** | 227.2 | **22.6** |
+| **A5** `Cloudflare/clairic-flash` (9B Zero-Shot) | 36.4 | 43.6 | 8.1 | 99.9 | 95.8 | 88.9 | 0.465 | 0.447 | 2,010.1 | 14.6 |
+
+> **Key Finding vs. Vanilla `Cloudflare/clairic-flash` (A5, 9B):** Even a 2.25× larger off-the-shelf System-One reader achieves the highest answerable-bucket quality (`82.9%` positive F1, `99.8%` positive grounding) yet collapses on adversarial unanswerable RAG (`96.8%` hallucination on `unanswerable_semantic`, `94.2%` on `retrieval_miss`, `ECE = 0.465`). Explicit `<ABS_GATE>` supervision + post-hoc Temperature Scaling ($T = 1.764$) + Bayes thresholding ($\tau^* = 0.48$) cuts Forced Hallucination **11.7×** while running **8.8× faster** at p50 on the same L4 GPU.
 
 ### Per-Bucket Breakdown
 
@@ -75,7 +79,8 @@ Every invariant is enforced by unit tests (`tests/test_math_invariants.py`) and 
 | **A1** `DeBERTa-v3-base` | 71.7 | 26.8% | 7.4% | 47.0% |
 | **A2** `Qwen3-4B` Unconstrained | 49.6 | 76.0% | 74.2% | 0.0% |
 | **A3** `Qwen3-4B` + Naive XGrammar | 51.8 | 100.0% | 100.0% | 0.0% |
-| **A4** **Mini-Clairic (Ours)** | 65.5 | **9.9%** | **5.8%** | **56.2%** |
+| **A4** **Mini-Clairic (Ours, 4B)** | 65.5 | **9.9%** | **5.8%** | **56.2%** |
+| **A5** `Cloudflare/clairic-flash` (9B) | **82.9** | 96.8% | 94.2% | 0.0% |
 
 ### Ablation Study (`docs/tables/table2_ablation_study.tex`)
 
@@ -127,7 +132,7 @@ PYTHONPATH=. .venv/bin/python .agent/hooks/verify_invariants.py --stage post_eva
 
 ### 2. Full Publication Run on Google Colab (L4 24GB / A100 40GB)
 
-Open [`notebooks/run_on_colab.ipynb`](notebooks/run_on_colab.ipynb) with an **A100** or **L4** runtime. Cells 1–7 reproduce the complete `20k / 2.5k / 2.5k` run using [`configs/full_colab_l4.yaml`](configs/full_colab_l4.yaml) (`Qwen/Qwen3-4B-Instruct-2507`), checkpointing every 500 steps to Google Drive and exporting `acl_artifacts_overleaf.zip`. Cell 8 optionally benchmarks `Cloudflare/clairic-flash` (9B) in an isolated `uv venv` with automatic SM80/SM89 fallback.
+Open [`notebooks/run_on_colab.ipynb`](notebooks/run_on_colab.ipynb) with an **A100** or **L4** runtime. Cells 1–7 reproduce the complete `20k / 2.5k / 2.5k` run using [`configs/full_colab_l4.yaml`](configs/full_colab_l4.yaml) (`Qwen/Qwen3-4B-Instruct-2507`), checkpointing every 500 steps to Google Drive and exporting `acl_artifacts_overleaf.zip`. Cell 8 benchmarks `Cloudflare/clairic-flash` (9B, A5) in an isolated `uv venv` with automatic SM80/SM89 fallback and 25-sample Drive resume.
 
 ---
 
