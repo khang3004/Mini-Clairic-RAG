@@ -1,0 +1,59 @@
+seed: 42
+
+data:
+  dataset_name: rajpurkar/squad_v2
+  raw_dir: data/raw
+  processed_dir: data/processed
+  dense_model: BAAI/bge-small-en-v1.5
+  train_size: 200
+  val_size: 50
+  test_size: 50
+  bucket_ratios: [0.5, 0.3, 0.2]
+  val_split_ratio: 0.1
+  rrf_k: 60
+  rrf_candidates: 50
+  # shortcut: cap indexed articles locally for <3min smoke test; full_colab_l4 uses null (entire split).
+  max_articles_per_split:
+    train: 40
+    val: 15
+    test: 15
+
+model:
+  backbone_name: Qwen/Qwen2.5-0.5B-Instruct
+  deberta_name: microsoft/deberta-v3-base
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  num_bins: 50
+  v_min: 0.0
+  v_max: 5.0
+  sigma_ratio: 0.75
+  max_length: 512
+  deberta_max_length: 384
+  max_new_tokens: 256
+
+training:
+  epochs: 1
+  deberta_epochs: 1
+  batch_size: 1
+  deberta_batch_size: 4
+  grad_accum: 8
+  lr: 2.0e-4
+  deberta_lr: 3.0e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  lambda_null: 1.0
+  lambda_hl: 0.5
+  precision: bf16
+  gradient_checkpointing: true
+  output_dir: checkpoints/smoke
+
+calibration:
+  cost_hallucination: 2.0
+  cost_false_abstain: 1.0
+  output_path: results/calibration.json
+
+evaluation:
+  results_dir: results
+  n_bootstrap: 200
+  num_ece_bins: 15
