@@ -140,6 +140,33 @@ def _register_special_token_forward_hook(model: nn.Module, orig_vocab_size: int,
     return emb.register_forward_hook(_fwd_hook)
 
 
+def _get_trunk_and_lm_head(backbone: nn.Module) -> tuple[nn.Module | None, nn.Module | None]:
+    """Return underlying transformer trunk and lm_head (preserving in-place LoRA & delta hooks)."""
+    base = backbone.get_base_model() if isinstance(backbone, PeftModel) else backbone
+    trunk = getattr(base, "model", None)
+    lm_head = base.get_output_embeddings() if hasattr(base, "get_output_embeddings") else None
+    return trunk, lm_head
+
+
+def _sigmoid(x: float) -> float:
+    return 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, x))))
+
+
+def _parse_json_pair(raw_output: str) -> tuple[str | None, str | None, bool]:
+    try:
+        parsed = json.loads(raw_output)
+        if (
+            isinstance(parsed, dict)
+            and set(parsed.keys()) == {"answer", "evidence_span"}
+            and isinstance(parsed["answer"], str)
+            and isinstance(parsed["evidence_span"], str)
+        ):
+            return parsed["answer"], parsed["evidence_span"], True
+    except json.JSONDecodeError:
+        pass
+    return None, None, False
+
+
 def _sync_tied_lm_head(model: nn.Module) -> None:
     """Keep tied lm_head consistent with resized input embeddings."""
     if hasattr(model, "tie_weights"):
@@ -369,35 +396,47 @@ class MiniClairic(nn.Module):
         gate_positions: torch.Tensor,
         lambda_null: float = 1.0,
         lambda_hl: float = 0.5,
+        use_sliced_lm_head: bool = True,
     ) -> dict[str, torch.Tensor]:
-        outputs = self.backbone(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            output_hidden_states=True,
-            use_cache=False,
-        )
-        logits = outputs.logits
-        hidden_states = _get_last_hidden_state(outputs)
-
         # Enforce strict -100 LM loss masking for is_null == 1 samples inside forward as well.
         masked_labels = labels.clone()
         null_mask = is_null.bool()
         if null_mask.any():
             masked_labels[null_mask] = -100
 
-        shift_logits = logits[..., :-1, :].contiguous()
-        shift_labels = masked_labels[..., 1:].contiguous()
-
-        valid_mask = shift_labels != -100
-        if valid_mask.any():
-            # Slice only supervised answer tokens before fp32 cross-entropy (saves GBs on 152k vocab).
-            loss_lm = F.cross_entropy(
-                shift_logits[valid_mask].float(),
-                shift_labels[valid_mask],
+        trunk, lm_head = _get_trunk_and_lm_head(self.backbone)
+        if use_sliced_lm_head and trunk is not None and lm_head is not None:
+            # Call trunk directly (avoids storing all layer hidden states) and project lm_head ONLY on supervised tokens.
+            trunk_out = trunk(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                use_cache=False,
             )
+            hidden_states = trunk_out.last_hidden_state
+            shift_hidden = hidden_states[..., :-1, :]
+            shift_labels = masked_labels[..., 1:]
+            valid_mask = shift_labels != -100
+            if valid_mask.any():
+                valid_logits = lm_head(shift_hidden[valid_mask])
+                loss_lm = F.cross_entropy(valid_logits.float(), shift_labels[valid_mask])
+            else:
+                loss_lm = 0.0 * hidden_states[:, :1, :1].float().sum()
         else:
-            # All-null micro-batch: keep graph connected with strictly zero LM loss.
-            loss_lm = 0.0 * shift_logits[:, :1, :1].float().sum()
+            outputs = self.backbone(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                output_hidden_states=True,
+                use_cache=False,
+            )
+            logits = outputs.logits
+            hidden_states = _get_last_hidden_state(outputs)
+            shift_logits = logits[..., :-1, :].contiguous()
+            shift_labels = masked_labels[..., 1:].contiguous()
+            valid_mask = shift_labels != -100
+            if valid_mask.any():
+                loss_lm = F.cross_entropy(shift_logits[valid_mask].float(), shift_labels[valid_mask])
+            else:
+                loss_lm = 0.0 * shift_logits[:, :1, :1].float().sum()
 
         z_null, chunk_out = self._compute_heads(hidden_states, chunk_end_positions, gate_positions)
         loss_null = F.binary_cross_entropy_with_logits(
@@ -460,12 +499,56 @@ class MiniClairic(nn.Module):
         return z_null
 
     @torch.no_grad()
+    def score_null_logits_batch(self, rows: list[dict[str, Any]], batch_size: int = 16) -> list[float]:
+        """Batched left-padded trunk prefill returning raw z_null logits in original row order."""
+        self.eval()
+        if not rows:
+            return []
+        max_prompt = max(256, int(self.config.get("max_length", 768)) - int(self.config.get("max_new_tokens", 128)))
+        pad_id = int(self.tokenizer.pad_token_id)
+        tokenized = [
+            build_prompt_ids(self.tokenizer, r["chunks"], r["question"], max_prompt)
+            for r in rows
+        ]
+        order = sorted(range(len(rows)), key=lambda i: len(tokenized[i][0]), reverse=True)
+        out_logits = [0.0] * len(rows)
+        trunk, _ = _get_trunk_and_lm_head(self.backbone)
+
+        for start in range(0, len(order), batch_size):
+            idxs = order[start : start + batch_size]
+            max_len = max(len(tokenized[i][0]) for i in idxs)
+            input_ids, attn_mask, g_pos = [], [], []
+            for i in idxs:
+                p_ids, _, gp = tokenized[i]
+                pad_len = max_len - len(p_ids)
+                input_ids.append([pad_id] * pad_len + p_ids)
+                attn_mask.append([0] * pad_len + [1] * len(p_ids))
+                g_pos.append(gp + pad_len)
+            in_t = torch.tensor(input_ids, dtype=torch.long, device=self.device)
+            mask_t = torch.tensor(attn_mask, dtype=torch.long, device=self.device)
+            pos_t = (mask_t.cumsum(dim=-1) - 1).clamp_min(0)
+
+            if trunk is not None:
+                hidden = trunk(input_ids=in_t, attention_mask=mask_t, position_ids=pos_t, use_cache=False).last_hidden_state
+            else:
+                hidden = _get_last_hidden_state(
+                    self.backbone(input_ids=in_t, attention_mask=mask_t, position_ids=pos_t, use_cache=False, output_hidden_states=True)
+                )
+            b_idx = torch.arange(len(idxs), device=self.device)
+            g_pos_t = torch.tensor(g_pos, dtype=torch.long, device=self.device)
+            z_null_t = self.null_head(hidden[b_idx, g_pos_t].float()).squeeze(-1)
+            for i, z in zip(idxs, z_null_t.cpu().tolist()):
+                out_logits[i] = float(z)
+        return out_logits
+
+    @torch.no_grad()
     def predict(
         self,
         chunks: list[str],
         question: str,
         tau: float = 0.5,
         temperature: float = 1.0,
+        bias: float = 0.0,
         max_new_tokens: int | None = None,
         disable_early_exit: bool = False,
     ) -> dict[str, Any]:
@@ -476,8 +559,8 @@ class MiniClairic(nn.Module):
             max_new_tokens = int(self.config.get("max_new_tokens", 128))
 
         prefill_out, z_null, prefill_ms, chunk_grades, prompt_len, _ = self._prefill_once(chunks, question)
-        raw_p_null = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z_null))))
-        p_null = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z_null / max(temperature, 1e-4)))))
+        raw_p_null = _sigmoid(z_null)
+        p_null = _sigmoid((z_null + bias) / max(temperature, 1e-4))
 
         if not disable_early_exit and p_null > tau:
             latency_ms = (time.perf_counter() - t_start) * 1000.0
@@ -545,22 +628,7 @@ class MiniClairic(nn.Module):
         log_prob_sum = float(log_prob_sum_t.item())
 
         raw_output = self.tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
-        answer: str | None = None
-        evidence_span: str | None = None
-        syntax_valid = False
-        try:
-            parsed = json.loads(raw_output)
-            if (
-                isinstance(parsed, dict)
-                and set(parsed.keys()) == {"answer", "evidence_span"}
-                and isinstance(parsed["answer"], str)
-                and isinstance(parsed["evidence_span"], str)
-            ):
-                syntax_valid = True
-                answer = parsed["answer"]
-                evidence_span = parsed["evidence_span"]
-        except json.JSONDecodeError:
-            syntax_valid = False
+        answer, evidence_span, syntax_valid = _parse_json_pair(raw_output)
 
         # For ablation A4b (no early-exit), decode runs unconditionally and gate post-filters here.
         if disable_early_exit and p_null > tau:
@@ -588,6 +656,200 @@ class MiniClairic(nn.Module):
             "latency_ms": latency_ms,
             "full_latency_ms": latency_ms,
             "raw_output": raw_output,
+        }
+
+    @torch.no_grad()
+    def predict_batch_all_variants(
+        self,
+        rows: list[dict[str, Any]],
+        temperature: float = 1.0,
+        tau: float = 0.5,
+        bias: float = 0.0,
+        max_new_tokens: int | None = None,
+        batch_size: int = 16,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Run batched left-padded greedy XGrammar ONCE and derive A4, A4a, and A4b identically."""
+        self.eval()
+        n = len(rows)
+        if n == 0:
+            return {"A4_mini_clairic": [], "A4a_no_temp_scaling": [], "A4b_no_early_exit": []}
+        if max_new_tokens is None:
+            max_new_tokens = int(self.config.get("max_new_tokens", 128))
+        max_prompt = max(256, int(self.config.get("max_length", 768)) - int(self.config.get("max_new_tokens", 128)))
+        pad_id = int(self.tokenizer.pad_token_id)
+        eos_id = self.tokenizer.eos_token_id
+        xgr_constraint = self.get_xgrammar()
+        if hasattr(self.backbone.config, "use_cache"):
+            self.backbone.config.use_cache = True
+
+        tokenized = [
+            build_prompt_ids(self.tokenizer, r["chunks"], r["question"], max_prompt)
+            for r in rows
+        ]
+        order = sorted(range(n), key=lambda i: len(tokenized[i][0]), reverse=True)
+
+        a4_out: list[dict[str, Any] | None] = [None] * n
+        a4a_out: list[dict[str, Any] | None] = [None] * n
+        a4b_out: list[dict[str, Any] | None] = [None] * n
+
+        for start in range(0, n, batch_size):
+            idxs = order[start : start + batch_size]
+            bsz = len(idxs)
+            max_len = max(len(tokenized[i][0]) for i in idxs)
+            input_ids, attn_mask, c_pos, g_pos = [], [], [], []
+            for i in idxs:
+                p_ids, cp, gp = tokenized[i]
+                pad_len = max_len - len(p_ids)
+                input_ids.append([pad_id] * pad_len + p_ids)
+                attn_mask.append([0] * pad_len + [1] * len(p_ids))
+                c_pos.append([p + pad_len for p in cp])
+                g_pos.append(gp + pad_len)
+
+            in_t = torch.tensor(input_ids, dtype=torch.long, device=self.device)
+            mask_t = torch.tensor(attn_mask, dtype=torch.long, device=self.device)
+            pos_t = (mask_t.cumsum(dim=-1) - 1).clamp_min(0)
+            c_pos_t = torch.tensor(c_pos, dtype=torch.long, device=self.device)
+            g_pos_t = torch.tensor(g_pos, dtype=torch.long, device=self.device)
+
+            prefill_out = self.backbone(
+                input_ids=in_t,
+                attention_mask=mask_t,
+                position_ids=pos_t,
+                use_cache=True,
+                output_hidden_states=True,
+            )
+            hidden = _get_last_hidden_state(prefill_out)
+            z_null_t, chunk_out_t = self._compute_heads(hidden, c_pos_t, g_pos_t)
+            z_null_list = z_null_t.cpu().tolist()
+            stats = self.chunk_head.predict_distribution(chunk_out_t)
+            exp_cpu = stats["expected"].cpu().tolist()
+            q10_cpu = stats["q10"].cpu().tolist()
+            med_cpu = stats["median"].cpu().tolist()
+            q90_cpu = stats["q90"].cpu().tolist()
+            pmf_cpu = stats["pmf"].cpu().tolist() if stats["pmf"] is not None else None
+
+            matchers = [xgr_constraint.new_matcher() for _ in range(bsz)]
+            bitmask = xgr_constraint.allocate_reusable_bitmask(bsz)
+            active = [True] * bsz
+            gen_ids: list[list[int]] = [[] for _ in range(bsz)]
+            lp_sums = torch.zeros(bsz, dtype=torch.float32, device=self.device)
+            past_kv = prefill_out.past_key_values
+            next_logits = prefill_out.logits[:, -1, :]
+            b_arange = torch.arange(bsz, device=self.device)
+            cur_mask = mask_t
+
+            for _ in range(max_new_tokens):
+                if not any(active):
+                    break
+                xgr_constraint.xgr.reset_token_bitmask(bitmask)
+                for j in range(bsz):
+                    if active[j] and not matchers[j].is_terminated():
+                        matchers[j].fill_next_token_bitmask(bitmask, j)
+                masked = xgr_constraint.apply_bitmask(next_logits.float(), bitmask)
+                for j in range(bsz):
+                    if not active[j]:
+                        masked[j].fill_(-1e9)
+                        masked[j, pad_id] = 0.0
+                next_tok_t = torch.argmax(masked, dim=-1)
+                tok_logits = masked[b_arange, next_tok_t]
+                lse = torch.logsumexp(masked, dim=-1)
+                lp_t = tok_logits - lse
+                lp_t = torch.where(torch.isfinite(lp_t), lp_t, torch.zeros_like(lp_t))
+                tok_cpu = next_tok_t.cpu().tolist()
+
+                for j in range(bsz):
+                    if not active[j]:
+                        continue
+                    tok = int(tok_cpu[j])
+                    lp_sums[j] = lp_sums[j] + lp_t[j]
+                    if not matchers[j].accept_token(tok):
+                        raise RuntimeError(f"Batched XGrammar rejected token {tok} at batch index {j}.")
+                    gen_ids[j].append(tok)
+                    if (eos_id is not None and tok == int(eos_id)) or matchers[j].is_terminated():
+                        active[j] = False
+
+                if not any(active):
+                    break
+                cur_mask = torch.cat([cur_mask, torch.ones((bsz, 1), dtype=torch.long, device=self.device)], dim=-1)
+                step_pos = (cur_mask.sum(dim=-1, keepdim=True) - 1).clamp_min(0)
+                step_out = self.backbone(
+                    input_ids=next_tok_t.unsqueeze(1),
+                    attention_mask=cur_mask,
+                    position_ids=step_pos,
+                    past_key_values=past_kv,
+                    use_cache=True,
+                )
+                past_kv = step_out.past_key_values
+                next_logits = step_out.logits[:, -1, :]
+
+            lp_sums_cpu = lp_sums.cpu().tolist()
+            for j, orig_idx in enumerate(idxs):
+                chunks = rows[orig_idx]["chunks"]
+                z_null = float(z_null_list[j])
+                raw_p = _sigmoid(z_null)
+                cal_p = _sigmoid((z_null + bias) / max(temperature, 1e-4))
+                grades = [
+                    {
+                        "expected": float(exp_cpu[j][k]),
+                        "q10": float(q10_cpu[j][k]),
+                        "median": float(med_cpu[j][k]),
+                        "q90": float(q90_cpu[j][k]),
+                        "pmf": pmf_cpu[j][k] if pmf_cpu is not None else None,
+                    }
+                    for k in range(3)
+                ]
+                raw_text = self.tokenizer.decode(gen_ids[j], skip_special_tokens=True).strip()
+                ans, ev, valid = _parse_json_pair(raw_text)
+                span_full = ground_evidence_span(chunks, ev) if valid else None
+                conf_full = float(math.exp(max(float(lp_sums_cpu[j]), -100.0))) if gen_ids[j] else None
+                n_tok = len(gen_ids[j])
+
+                def _make_variant(p_val: float, exit_tau: float, early_exit: bool) -> dict[str, Any]:
+                    is_null_pred = p_val > exit_tau
+                    if early_exit and is_null_pred:
+                        return {
+                            "answer": None,
+                            "evidence_span": None,
+                            "span": None,
+                            "raw_z_null": z_null,
+                            "raw_p_null": raw_p,
+                            "p_null": p_val,
+                            "confidence": None,
+                            "chunk_grades": grades,
+                            "early_exited": True,
+                            "syntax_valid": True,
+                            "tokens_generated": 0,
+                            "prefill_ms": None,
+                            "latency_ms": None,
+                            "full_latency_ms": None,
+                            "raw_output": "",
+                        }
+                    return {
+                        "answer": None if is_null_pred else ans,
+                        "evidence_span": None if is_null_pred else ev,
+                        "span": None if is_null_pred else span_full,
+                        "raw_z_null": z_null,
+                        "raw_p_null": raw_p,
+                        "p_null": p_val,
+                        "confidence": conf_full,
+                        "chunk_grades": grades,
+                        "early_exited": False,
+                        "syntax_valid": valid,
+                        "tokens_generated": n_tok,
+                        "prefill_ms": None,
+                        "latency_ms": None,
+                        "full_latency_ms": None,
+                        "raw_output": raw_text,
+                    }
+
+                a4_out[orig_idx] = _make_variant(cal_p, tau, early_exit=True)
+                a4a_out[orig_idx] = _make_variant(raw_p, 0.5, early_exit=True)
+                a4b_out[orig_idx] = _make_variant(cal_p, tau, early_exit=False)
+
+        return {
+            "A4_mini_clairic": [x for x in a4_out if x is not None],
+            "A4a_no_temp_scaling": [x for x in a4a_out if x is not None],
+            "A4b_no_early_exit": [x for x in a4b_out if x is not None],
         }
 
     def save_checkpoint(self, save_dir: Path) -> None:
