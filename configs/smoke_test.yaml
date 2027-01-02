@@ -30,7 +30,7 @@ model:
   sigma_ratio: 0.75
   max_length: 512
   deberta_max_length: 384
-  max_new_tokens: 256
+  max_new_tokens: 384
 
 training:
   epochs: 1
