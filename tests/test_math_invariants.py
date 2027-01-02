@@ -172,3 +172,201 @@ def test_xgrammar_enforces_valid_json_on_dummy_logits() -> None:
     # Verify hard RuntimeError on invalid schema (zero silent fallback).
     with pytest.raises(RuntimeError):
         XGrammarJSONConstraint(tok, vocab_size=vocab_size, schema={"type": "not_a_valid_type"})
+
+
+def test_query_precedes_chunk_end_tokens_and_receives_hl_grad() -> None:
+    model = _make_tiny_mini_clairic()
+    chunks = ["First context passage.", "Second context passage.", "Third context passage."]
+    question = "What rare marker token ZEBRAQUERY appears?"
+    prompt_ids, c_pos, g_pos = build_prompt_ids(model.tokenizer, chunks, question)
+    q_ids = model.tokenizer.encode(" ZEBRAQUERY", add_special_tokens=False)
+    q_first = next(i for i, tid in enumerate(prompt_ids) if tid == q_ids[0])
+    assert q_first < c_pos[0] < c_pos[1] < c_pos[2] < g_pos, (
+        f"Expected query ({q_first}) < chunks ({c_pos}) < gate ({g_pos})"
+    )
+
+    # Verify non-zero gradient from loss_hl reaches the question token embeddings via causal attention.
+    emb = model.backbone.get_input_embeddings()
+    emb.weight.requires_grad_(True)
+    input_ids = torch.tensor([prompt_ids], dtype=torch.long)
+    attn = torch.ones_like(input_ids)
+    out = model.backbone(input_ids=input_ids, attention_mask=attn, output_hidden_states=True, use_cache=False)
+    h_chunks = out.hidden_states[-1][0, c_pos].float().unsqueeze(0)
+    chunk_out = model.chunk_head(h_chunks)
+    loss_hl = model.chunk_head.compute_loss(chunk_out, torch.tensor([[5.0, 1.0, 0.2]]))
+    loss_hl.backward()
+    q_grad = emb.weight.grad[q_ids[0]].abs().sum().item()
+    assert q_grad > 0.0, f"Question token received ZERO gradient from HL-Gauss loss ({q_grad})"
+
+
+def test_prepare_for_inference_preserves_logits() -> None:
+    from peft import LoraConfig, PeftModel, get_peft_model
+
+    tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    orig_v = len(tok)
+    tok.add_special_tokens({"additional_special_tokens": SPECIAL_TOKENS})
+    cfg = Qwen2Config(
+        vocab_size=len(tok),
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=True,
+    )
+    base = Qwen2ForCausalLM(cfg)
+    lora_cfg = LoraConfig(
+        r=4,
+        lora_alpha=8,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        task_type="CAUSAL_LM",
+    )
+    peft_backbone = get_peft_model(base, lora_cfg)
+    # Set non-zero LoRA B & special_token_delta weights so merging actually changes base weights.
+    with torch.no_grad():
+        for name, p in peft_backbone.named_parameters():
+            if "lora_B" in name:
+                p.fill_(0.02)
+    meta = {
+        "backbone_name": "tiny-qwen2",
+        "num_bins": 50,
+        "v_min": 0.0,
+        "v_max": 5.0,
+        "sigma_ratio": 0.75,
+        "max_length": 512,
+        "max_new_tokens": 64,
+        "use_mse_head": False,
+        "orig_vocab_size": orig_v,
+        "precision": "fp32",
+    }
+    model = MiniClairic(peft_backbone, tok, meta, orig_v, device=torch.device("cpu"))
+    with torch.no_grad():
+        model.special_token_delta.fill_(0.05)
+
+    model.eval()
+    chunks = ["Alpha chunk.", "Beta chunk.", "Gamma chunk."]
+    with torch.no_grad():
+        out_before, z_before, _, _, _, _ = model._prefill_once(chunks, "Who is alpha?")
+        logits_before = out_before.logits[:, -1, :].clone()
+
+    assert isinstance(model.backbone, PeftModel)
+    model.prepare_for_inference()
+    assert not isinstance(model.backbone, PeftModel)
+
+    with torch.no_grad():
+        out_after, z_after, _, _, _, _ = model._prefill_once(chunks, "Who is alpha?")
+        logits_after = out_after.logits[:, -1, :].clone()
+
+    assert abs(z_before - z_after) < 1e-3, f"z_null drifted after merge: {z_before} vs {z_after}"
+    assert torch.allclose(logits_before, logits_after, atol=1e-3), (
+        f"Max logit drift: {(logits_before - logits_after).abs().max().item()}"
+    )
+
+
+def test_nullable_xgrammar_accepts_null_and_string() -> None:
+    from src.models.baselines import _parse_json_answer
+    from src.models.xgrammar_wrapper import NULLABLE_ANSWER_JSON_SCHEMA
+
+    tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    vocab_size = 151936
+    constraint = XGrammarJSONConstraint(tok, vocab_size=vocab_size, schema=NULLABLE_ANSWER_JSON_SCHEMA)
+
+    for target in [
+        '{"answer": null, "evidence_span": null}',
+        '{"answer": "Paris", "evidence_span": "The capital is Paris."}',
+    ]:
+        matcher = constraint.new_matcher()
+        bitmask = constraint.allocate_reusable_bitmask(1)
+        ids = tok.encode(target, add_special_tokens=False) + [tok.eos_token_id]
+        emitted: list[int] = []
+        for t_id in ids:
+            logits = torch.full((1, vocab_size), -10.0)
+            logits[0, t_id] = 50.0
+            masked = constraint.mask_logits_fast(matcher, logits, bitmask)
+            chosen = int(torch.argmax(masked, dim=-1).item())
+            assert matcher.accept_token(chosen)
+            emitted.append(chosen)
+            if matcher.is_terminated():
+                break
+        decoded = tok.decode(emitted, skip_special_tokens=True)
+        ans, ev, valid = _parse_json_answer(decoded, allow_null=True)
+        assert valid is True, f"Failed nullable parse: {decoded!r}"
+        parsed = json.loads(target)
+        assert (ans, ev) == (parsed["answer"], parsed["evidence_span"])
+
+
+def test_paired_bootstrap_significance() -> None:
+    from src.evaluation.metrics import paired_bootstrap_test
+
+    n = 100
+    good = [
+        {"id": str(i), "is_null": 0, "gold_answer": "paris", "pred_answer": "paris"}
+        for i in range(n)
+    ]
+    bad = [
+        {"id": str(i), "is_null": 0, "gold_answer": "paris", "pred_answer": "london"}
+        for i in range(n)
+    ]
+    res_diff = paired_bootstrap_test(good, bad, metric="f1", n_bootstrap=500, seed=42)
+    assert res_diff["delta"] == pytest.approx(1.0)
+    assert res_diff["p_value"] < 0.01
+
+    res_same = paired_bootstrap_test(good, good, metric="f1", n_bootstrap=500, seed=42)
+    assert res_same["delta"] == pytest.approx(0.0)
+    assert res_same["p_value"] > 0.5
+
+
+def test_architecture_param_count_exact() -> None:
+    from peft import LoraConfig, get_peft_model
+
+    tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    orig_v = len(tok)
+    tok.add_special_tokens({"additional_special_tokens": SPECIAL_TOKENS})
+    cfg = Qwen2Config(
+        vocab_size=len(tok),
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=True,
+    )
+    base = Qwen2ForCausalLM(cfg)
+    lora_cfg = LoraConfig(
+        r=8,
+        lora_alpha=16,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        task_type="CAUSAL_LM",
+    )
+    peft_backbone = get_peft_model(base, lora_cfg)
+    meta = {
+        "backbone_name": "tiny-qwen2",
+        "num_bins": 50,
+        "v_min": 0.0,
+        "v_max": 5.0,
+        "sigma_ratio": 0.75,
+        "max_length": 512,
+        "max_new_tokens": 64,
+        "use_mse_head": False,
+        "orig_vocab_size": orig_v,
+        "precision": "fp32",
+    }
+    model = MiniClairic(peft_backbone, tok, meta, orig_v, device=torch.device("cpu"))
+    actual = model.count_trainable_parameters()
+    est = MiniClairic.estimate_architecture_params(
+        num_hidden_layers=2,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        lora_r=8,
+        num_bins=50,
+        num_special=len(SPECIAL_TOKENS),
+    )
+    assert actual == est, f"Param mismatch: actual={actual} vs est={est}"

@@ -64,11 +64,11 @@ def build_prompt_ids(
     trunc_chunks = [truncate_text_by_tokens(tokenizer, c, per_chunk_budget) for c in chunks]
 
     prompt_text = (
+        f"[QUESTION]: {q_text}\n"
         "[CONTEXT]\n"
         f"[Chunk 1]: {trunc_chunks[0]} [CHUNK_1_END]\n"
         f"[Chunk 2]: {trunc_chunks[1]} [CHUNK_2_END]\n"
         f"[Chunk 3]: {trunc_chunks[2]} [CHUNK_3_END]\n"
-        f"[QUESTION]: {q_text}\n"
         f"[SCHEMA]: {SCHEMA_TEXT}\n"
         "<ABS_GATE>"
     )
@@ -116,11 +116,11 @@ def _get_last_hidden_state(outputs: Any) -> torch.Tensor:
     raise RuntimeError("Backbone forward output missing hidden_states (pass output_hidden_states=True).")
 
 
-def _register_special_token_forward_hook(model: nn.Module, orig_vocab_size: int, delta: nn.Parameter) -> None:
+def _register_special_token_forward_hook(model: nn.Module, orig_vocab_size: int, delta: nn.Parameter) -> Any:
     """Add trainable 4-row delta to newly appended special tokens without tracking full embed table."""
     emb = model.get_input_embeddings()
     if emb is None or not hasattr(emb, "weight"):
-        return
+        return None
     emb.weight.requires_grad_(False)
 
     def _fwd_hook(_module: nn.Module, args: tuple[Any, ...], output: torch.Tensor) -> torch.Tensor:
@@ -137,7 +137,7 @@ def _register_special_token_forward_hook(model: nn.Module, orig_vocab_size: int,
         out[mask] = out[mask] + delta.to(device=output.device, dtype=output.dtype)[idx]
         return out
 
-    emb.register_forward_hook(_fwd_hook)
+    return emb.register_forward_hook(_fwd_hook)
 
 
 def _sync_tied_lm_head(model: nn.Module) -> None:
@@ -196,11 +196,86 @@ class MiniClairic(nn.Module):
         self.special_token_delta = nn.Parameter(
             torch.zeros(num_special, hidden_size, device=self.device, dtype=torch.float32)
         )
-        _register_special_token_forward_hook(self.backbone, self.orig_vocab_size, self.special_token_delta)
+        self._delta_hook_handle = _register_special_token_forward_hook(
+            self.backbone, self.orig_vocab_size, self.special_token_delta
+        )
+        self._merged_for_inference = False
 
         out_emb = self.backbone.get_output_embeddings()
         self.vocab_size = int(out_emb.weight.shape[0]) if out_emb is not None else len(tokenizer)
         self._xgrammar: XGrammarJSONConstraint | None = None
+
+    def count_trainable_parameters(self) -> dict[str, int]:
+        lora = sum(p.numel() for n, p in self.backbone.named_parameters() if p.requires_grad)
+        null_h = sum(p.numel() for p in self.null_head.parameters())
+        chunk_h = sum(p.numel() for p in self.chunk_head.parameters())
+        delta = self.special_token_delta.numel()
+        return {
+            "lora": lora,
+            "null_head": null_h,
+            "chunk_head": chunk_h,
+            "special_token_delta": delta,
+            "total": lora + null_h + chunk_h + delta,
+        }
+
+    @staticmethod
+    def estimate_architecture_params(
+        num_hidden_layers: int,
+        hidden_size: int,
+        intermediate_size: int,
+        num_attention_heads: int,
+        num_key_value_heads: int,
+        head_dim: int | None = None,
+        lora_r: int = 16,
+        num_bins: int = 50,
+        num_special: int = 4,
+    ) -> dict[str, int]:
+        """Exact closed-form trainable parameter count for 7-projection LoRA + heads + delta."""
+        hd = head_dim if head_dim is not None else (hidden_size // num_attention_heads)
+        q_out = num_attention_heads * hd
+        kv_out = num_key_value_heads * hd
+        lora_per_layer = lora_r * (
+            (hidden_size + q_out)      # q_proj
+            + (hidden_size + kv_out)   # k_proj
+            + (hidden_size + kv_out)   # v_proj
+            + (q_out + hidden_size)    # o_proj
+            + (hidden_size + intermediate_size)  # gate_proj
+            + (hidden_size + intermediate_size)  # up_proj
+            + (intermediate_size + hidden_size)  # down_proj
+        )
+        lora_total = num_hidden_layers * lora_per_layer
+        mid_null = max(hidden_size // 4, 32)
+        null_h = (hidden_size * mid_null + mid_null) + (mid_null * 1 + 1)
+        mid_chunk = max(hidden_size // 4, 32)
+        # Linear(d, mid) + LayerNorm(mid) (weight + bias) + Linear(mid, num_bins)
+        chunk_h = (hidden_size * mid_chunk + mid_chunk) + (2 * mid_chunk) + (mid_chunk * num_bins + num_bins)
+        delta = num_special * hidden_size
+        return {
+            "lora": lora_total,
+            "null_head": null_h,
+            "chunk_head": chunk_h,
+            "special_token_delta": delta,
+            "total": lora_total + null_h + chunk_h + delta,
+        }
+
+    def prepare_for_inference(self) -> "MiniClairic":
+        """Merge LoRA weights for fast inference while preserving tied lm_head & special-token delta hook."""
+        if self._merged_for_inference:
+            return self
+        if isinstance(self.backbone, PeftModel):
+            # Remove hook before merge_and_unload() strips PeftModel wrapper, then re-attach to base embed_tokens.
+            if self._delta_hook_handle is not None:
+                self._delta_hook_handle.remove()
+                self._delta_hook_handle = None
+            self.backbone = self.backbone.merge_and_unload()
+            self._delta_hook_handle = _register_special_token_forward_hook(
+                self.backbone, self.orig_vocab_size, self.special_token_delta
+            )
+        if hasattr(self.backbone.config, "use_cache"):
+            self.backbone.config.use_cache = True
+        self.eval()
+        self._merged_for_inference = True
+        return self
 
     @classmethod
     def from_pretrained(
@@ -427,22 +502,25 @@ class MiniClairic(nn.Module):
         # Reuse prefill past_key_values & final logits in manual XGrammar-masked greedy decode.
         xgr_constraint = self.get_xgrammar()
         matcher = xgr_constraint.new_matcher()
+        bitmask = xgr_constraint.allocate_reusable_bitmask(1)
         past_kv = prefill_out.past_key_values
         next_logits = prefill_out.logits[:, -1, :]
         eos_id = self.tokenizer.eos_token_id
         generated_ids: list[int] = []
-        log_prob_sum = 0.0
+        log_prob_sum_t = torch.zeros((), dtype=torch.float32, device=self.device)
+        step_ids = torch.empty((1, 1), dtype=torch.long, device=self.device)
         cur_len = prompt_len
 
         for _ in range(max_new_tokens):
             if matcher.is_terminated():
                 break
-            masked = xgr_constraint.mask_logits(matcher, next_logits.float())
-            log_probs = F.log_softmax(masked, dim=-1)
-            next_tok = int(torch.argmax(log_probs, dim=-1).item())
-            lp = float(log_probs[0, next_tok].item())
-            if math.isfinite(lp):
-                log_prob_sum += lp
+            masked = xgr_constraint.mask_logits_fast(matcher, next_logits.float(), bitmask)
+            next_tok_t = torch.argmax(masked, dim=-1)
+            next_tok = int(next_tok_t.item())
+            tok_logit = masked[0, next_tok_t[0]]
+            lse = torch.logsumexp(masked[0], dim=-1)
+            lp_t = tok_logit - lse
+            log_prob_sum_t = log_prob_sum_t + torch.where(torch.isfinite(lp_t), lp_t, torch.zeros_like(lp_t))
 
             if not matcher.accept_token(next_tok):
                 raise RuntimeError(f"XGrammar rejected argmax token {next_tok} during constrained decode.")
@@ -453,7 +531,7 @@ class MiniClairic(nn.Module):
                 break
 
             cur_len += 1
-            step_ids = torch.tensor([[next_tok]], dtype=torch.long, device=self.device)
+            step_ids[0, 0] = next_tok
             step_mask = torch.ones((1, cur_len), dtype=torch.long, device=self.device)
             step_out = self.backbone(
                 input_ids=step_ids,
@@ -463,6 +541,8 @@ class MiniClairic(nn.Module):
             )
             past_kv = step_out.past_key_values
             next_logits = step_out.logits[:, -1, :]
+
+        log_prob_sum = float(log_prob_sum_t.item())
 
         raw_output = self.tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
         answer: str | None = None

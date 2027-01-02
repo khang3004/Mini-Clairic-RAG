@@ -18,6 +18,16 @@ ANSWER_JSON_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+NULLABLE_ANSWER_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "answer": {"anyOf": [{"type": "string", "maxLength": 120}, {"type": "null"}]},
+        "evidence_span": {"anyOf": [{"type": "string", "maxLength": 240}, {"type": "null"}]},
+    },
+    "required": ["answer", "evidence_span"],
+    "additionalProperties": False,
+}
+
 
 def _import_xgrammar() -> Any:
     try:
@@ -132,15 +142,39 @@ class XGrammarJSONConstraint:
         except Exception as exc:
             raise RuntimeError(f"Failed to apply XGrammar token bitmask: {exc}") from exc
 
-    def mask_logits(self, matcher: Any, scores: torch.Tensor) -> torch.Tensor:
-        """Mask a single (1, V) or (V,) logits tensor for one step of manual decoding."""
+    def allocate_reusable_bitmask(self, batch_size: int = 1) -> torch.Tensor:
+        """Allocate a reusable token bitmask once per sequence to avoid per-step alloc overhead."""
+        return self.xgr.allocate_token_bitmask(batch_size, self.vocab_size)
+
+    def mask_logits_fast(
+        self,
+        matcher: Any,
+        scores: torch.Tensor,
+        bitmask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Mask a single (1, V) or (V,) logits tensor reusing a caller-allocated bitmask."""
         squeeze = scores.dim() == 1
         s2d = scores.unsqueeze(0) if squeeze else scores
-        bitmask = self.xgr.allocate_token_bitmask(1, self.vocab_size)
+        self.xgr.reset_token_bitmask(bitmask)
         if not matcher.is_terminated():
             matcher.fill_next_token_bitmask(bitmask, 0)
-        masked = self.apply_bitmask(s2d, bitmask)
-        return masked.squeeze(0) if squeeze else masked
+        try:
+            if s2d.device.type == "cuda":
+                out = s2d.clone()
+                bm = bitmask.to(device=out.device, non_blocking=True)
+                self.xgr.apply_token_bitmask_inplace(
+                    out, bm, vocab_size=self.vocab_size, backend="auto"
+                )
+                return out.squeeze(0) if squeeze else out
+            masked = self.apply_bitmask(s2d, bitmask)
+            return masked.squeeze(0) if squeeze else masked
+        except Exception as exc:
+            raise RuntimeError(f"Failed to apply XGrammar token bitmask (fast path): {exc}") from exc
+
+    def mask_logits(self, matcher: Any, scores: torch.Tensor) -> torch.Tensor:
+        """Mask a single (1, V) or (V,) logits tensor for one step of manual decoding."""
+        bitmask = self.allocate_reusable_bitmask(1)
+        return self.mask_logits_fast(matcher, scores, bitmask)
 
     def make_logits_processor(self, batch_size: int = 1) -> XGrammarHFLogitsProcessor:
         return XGrammarHFLogitsProcessor(self, batch_size=batch_size)
