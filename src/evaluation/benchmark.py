@@ -16,10 +16,11 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.evaluation.metrics import evaluate_predictions
+from src.evaluation.metrics import evaluate_predictions, paired_bootstrap_test
 from src.models.baselines import (
     A1DebertaBaseline,
     A2QwenUnconstrained,
+    A3QwenSFTNullable,
     A3QwenXGrammarNaive,
     A5ClairicReference,
 )
@@ -104,17 +105,20 @@ def main() -> None:
         else {}
     )
 
-    # A1 — DeBERTa-v3 Extractive Baseline
+    # A1 — DeBERTa-v3 Extractive Baseline (val-calibrated when calibration.json contains A1 entry)
     if _want("A1_deberta"):
-        print(f"[BENCH] Running A1_deberta ({len(test_rows)} test samples)...")
+        a1_cal = cal.get("models", {}).get("A1_deberta", {})
+        a1_temp = float(a1_cal.get("temperature", 1.0))
+        a1_tau = float(a1_cal.get("tau_star", 0.5))
+        print(f"[BENCH] Running A1_deberta ({len(test_rows)} test samples, T={a1_temp}, tau={a1_tau})...")
         a1 = A1DebertaBaseline(ckpt_root / "deberta_a1", max_length=int(m_cfg.get("deberta_max_length", 384)))
-        a1_recs = [_wrap_record(r, a1.predict(r["chunks"], r["question"])) for r in test_rows]
+        a1_recs = [_wrap_record(r, a1.predict(r["chunks"], r["question"], tau=a1_tau, temperature=a1_temp)) for r in test_rows]
         _save_preds(results_dir / "preds_A1_deberta.jsonl", a1_recs)
         summary["A1_deberta"] = evaluate_predictions(a1_recs, n_ece_bins=n_bins)
         del a1
         _release_memory()
 
-    # A2 — Qwen2.5 Unconstrained RAG
+    # A2 — Qwen Unconstrained RAG (nullable chat prompt)
     if _want("A2_qwen_unconstrained"):
         print("[BENCH] Running A2_qwen_unconstrained...")
         a2 = A2QwenUnconstrained(m_cfg["backbone_name"], precision=precision, max_new_tokens=max_new_tok)
@@ -124,9 +128,9 @@ def main() -> None:
         del a2
         _release_memory()
 
-    # A3 — Qwen2.5 Naive XGrammar (measures Forced Hallucination)
+    # A3 — Qwen Naive XGrammar (nullable CFG, zero-shot)
     if _want("A3_qwen_xgrammar_naive"):
-        print("[BENCH] Running A3_qwen_xgrammar_naive...")
+        print("[BENCH] Running A3_qwen_xgrammar_naive (nullable CFG)...")
         a3 = A3QwenXGrammarNaive(m_cfg["backbone_name"], precision=precision, max_new_tokens=max_new_tok)
         a3_recs = [_wrap_record(r, a3.predict(r["chunks"], r["question"])) for r in test_rows]
         _save_preds(results_dir / "preds_A3_qwen_xgrammar_naive.jsonl", a3_recs)
@@ -134,13 +138,27 @@ def main() -> None:
         del a3
         _release_memory()
 
+    # A3-SFT — Fair SFT baseline (identical LoRA + nullable JSON target + nullable CFG)
+    sft_dir = ckpt_root / "qwen_a3_sft_nullable"
+    if _want("A3_sft_nullable") and sft_dir.exists():
+        print("[BENCH] Running A3_sft_nullable (merged LoRA + nullable CFG)...")
+        a3s = A3QwenSFTNullable(
+            m_cfg["backbone_name"], adapter_dir=sft_dir, precision=precision, max_new_tokens=max_new_tok
+        )
+        a3s_recs = [_wrap_record(r, a3s.predict(r["chunks"], r["question"])) for r in test_rows]
+        _save_preds(results_dir / "preds_A3_sft_nullable.jsonl", a3s_recs)
+        summary["A3_sft_nullable"] = evaluate_predictions(a3s_recs, n_ece_bins=n_bins)
+        del a3s
+        _release_memory()
+
     # A4 — Mini-Clairic (Full) + A4a (No Temp Scaling) + A4b (No Early-Exit)
     a4b_mean_tokens: float | None = (
         summary.get("A4b_no_early_exit", {}).get("mean_generated_tokens")
     )
     if any(_want(n) for n in ("A4b_no_early_exit", "A4_mini_clairic", "A4a_no_temp_scaling")):
-        print("[BENCH] Loading A4_mini_clairic...")
+        print("[BENCH] Loading A4_mini_clairic (merging LoRA + delta for fast inference)...")
         a4 = MiniClairic.load_checkpoint(ckpt_root / "mini_clairic_a4")
+        a4.prepare_for_inference()
 
         a4b_recs: list[dict[str, Any]] | None = None
         if _want("A4b_no_early_exit"):
@@ -190,8 +208,9 @@ def main() -> None:
     # A4c — MSE Regression Head Ablation
     mse_dir = ckpt_root / "mini_clairic_a4c_mse"
     if _want("A4c_mse_head") and mse_dir.exists():
-        print("[BENCH] Running A4c_mse_head...")
+        print("[BENCH] Running A4c_mse_head (merged LoRA)...")
         a4c = MiniClairic.load_checkpoint(mse_dir)
+        a4c.prepare_for_inference()
         a4c_recs = [
             _wrap_record(r, a4c.predict(r["chunks"], r["question"], tau=tau_star, temperature=temp, max_new_tokens=max_new_tok, disable_early_exit=False))
             for r in test_rows
@@ -202,6 +221,29 @@ def main() -> None:
         )
         del a4c
         _release_memory()
+
+    # Paired bootstrap significance tests (A4 vs available baselines)
+    a4_path = results_dir / "preds_A4_mini_clairic.jsonl"
+    if a4_path.exists():
+        a4_loaded = [json.loads(l) for l in a4_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        n_boot = int(cfg["evaluation"].get("n_bootstrap", 1000))
+        sig: dict[str, Any] = {}
+        for label, fname in [
+            ("A4_vs_A1", "preds_A1_deberta.jsonl"),
+            ("A4_vs_A3_naive", "preds_A3_qwen_xgrammar_naive.jsonl"),
+            ("A4_vs_A3_sft_nullable", "preds_A3_sft_nullable.jsonl"),
+            ("A4_vs_A5", "preds_A5_clairic_reference.jsonl"),
+        ]:
+            fp = results_dir / fname
+            if fp.exists():
+                other = [json.loads(l) for l in fp.read_text(encoding="utf-8").splitlines() if l.strip()]
+                sig[label] = {
+                    "f1": paired_bootstrap_test(a4_loaded, other, metric="f1", n_bootstrap=n_boot),
+                    "forced_hallucination_rate": paired_bootstrap_test(
+                        a4_loaded, other, metric="forced_hallucination_rate", n_bootstrap=n_boot
+                    ),
+                }
+        summary["significance_tests"] = sig
 
     # A5 — Optional Cloudflare Clairic reference
     if selected is None:

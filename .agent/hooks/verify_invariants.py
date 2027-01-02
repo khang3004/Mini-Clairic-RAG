@@ -86,13 +86,14 @@ def check_acl_artifacts(results_dir: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", choices=["pre_train", "post_eval"], required=True)
+    parser.add_argument("--results_dir", type=str, default="results")
     args = parser.parse_args()
 
     if args.stage == "pre_train":
         check_data_leakage(Path("data/processed"))
         check_hl_gauss_math()
     elif args.stage == "post_eval":
-        check_acl_artifacts(Path("results"))
+        check_acl_artifacts(Path(args.results_dir))
 
 
 if __name__ == "__main__":

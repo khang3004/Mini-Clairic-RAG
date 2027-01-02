@@ -217,6 +217,7 @@ def evaluate_predictions(
             "coverage_80": coverage_80,
             "early_exit_rate": early_exit_rate,
             "latency_p50_ms": float(np.percentile(latencies, 50)),
+            "latency_mean_ms": float(np.mean(latencies)),
             "latency_p95_ms": float(np.percentile(latencies, 95)),
             "mean_generated_tokens": mean_toks,
             "pct_decode_tokens_saved": pct_saved,
@@ -230,3 +231,69 @@ def evaluate_predictions(
             buckets[b] = _subset_metrics(sub)
     overall["per_bucket"] = buckets
     return overall
+
+
+def paired_bootstrap_test(
+    records_a: list[dict[str, Any]],
+    records_b: list[dict[str, Any]],
+    metric: str = "f1",
+    n_bootstrap: int = 1000,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Two-sided paired bootstrap test comparing system A minus system B on aligned IDs."""
+    by_id_a = {r["id"]: r for r in records_a}
+    by_id_b = {r["id"]: r for r in records_b}
+    common_ids = sorted(set(by_id_a) & set(by_id_b))
+    if not common_ids:
+        raise ValueError("No overlapping sample IDs for paired bootstrap test.")
+
+    def _per_sample(rec_list: list[dict[str, Any]]) -> np.ndarray:
+        if metric == "f1":
+            return np.array([compute_f1(r["gold_answer"], r["pred_answer"]) for r in rec_list], dtype=np.float64)
+        if metric == "em":
+            return np.array([compute_exact(r["gold_answer"], r["pred_answer"]) for r in rec_list], dtype=np.float64)
+        if metric == "forced_hallucination_rate":
+            null_recs = [r for r in rec_list if int(r["is_null"]) == 1]
+            return np.array([float(r["pred_answer"] is not None) for r in null_recs], dtype=np.float64)
+        raise ValueError(f"Unsupported bootstrap metric: {metric}")
+
+    ra = [by_id_a[i] for i in common_ids]
+    rb = [by_id_b[i] for i in common_ids]
+    if metric == "abstention_f1":
+        y_null = np.array([int(r["is_null"]) for r in ra], dtype=np.int64)
+        pa = np.array([int(r["pred_answer"] is None) for r in ra], dtype=np.int64)
+        pb = np.array([int(r["pred_answer"] is None) for r in rb], dtype=np.int64)
+
+        def _abs_f1(p: np.ndarray, y: np.ndarray) -> float:
+            tp = float(np.sum((y == 1) & (p == 1)))
+            fp = float(np.sum((y == 0) & (p == 1)))
+            fn = float(np.sum((y == 1) & (p == 0)))
+            return (2.0 * tp / (2.0 * tp + fp + fn)) if (2.0 * tp + fp + fn) > 0 else 0.0
+
+        obs = _abs_f1(pa, y_null) - _abs_f1(pb, y_null)
+        rng = np.random.default_rng(seed)
+        n = len(y_null)
+        deltas = np.empty(n_bootstrap, dtype=np.float64)
+        for i in range(n_bootstrap):
+            idx = rng.integers(0, n, size=n)
+            deltas[i] = _abs_f1(pa[idx], y_null[idx]) - _abs_f1(pb[idx], y_null[idx])
+    else:
+        sa = _per_sample(ra)
+        sb = _per_sample(rb)
+        diff = sa - sb
+        obs = float(np.mean(diff))
+        rng = np.random.default_rng(seed)
+        n = len(diff)
+        idx = rng.integers(0, n, size=(n_bootstrap, n))
+        deltas = np.mean(diff[idx], axis=1)
+
+    p_le = float(np.mean(deltas <= 0.0))
+    p_ge = float(np.mean(deltas >= 0.0))
+    p_val = float(min(1.0, 2.0 * min(p_le, p_ge)))
+    return {
+        "n": int(len(ra) if metric != "forced_hallucination_rate" else np.sum([int(r["is_null"]) == 1 for r in ra])),
+        "delta": float(obs),
+        "ci_low": float(np.percentile(deltas, 2.5)),
+        "ci_high": float(np.percentile(deltas, 97.5)),
+        "p_value": p_val,
+    }

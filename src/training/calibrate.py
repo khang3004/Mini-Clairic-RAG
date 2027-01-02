@@ -79,51 +79,20 @@ def find_bayes_threshold(
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=str, required=True)
-    parser.add_argument("--checkpoint", type=str, default=None)
-    args = parser.parse_args()
-
-    cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-    ckpt_dir = Path(args.checkpoint) if args.checkpoint else ROOT / cfg["training"]["output_dir"] / "mini_clairic_a4"
-    val_path = ROOT / cfg["data"]["processed_dir"] / "val.jsonl"
-    out_path = ROOT / cfg["calibration"]["output_path"]
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    val_rows = [json.loads(line) for line in val_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    print(f"[CALIBRATE] Loading Mini-Clairic from {ckpt_dir} ({len(val_rows)} val samples)...")
-    model = MiniClairic.load_checkpoint(ckpt_dir)
-    model.eval()
-
-    logits_list: list[float] = []
-    labels_list: list[int] = []
-    for row in val_rows:
-        z_null = model.score_null_logit(row["chunks"], row["question"])
-        logits_list.append(z_null)
-        labels_list.append(int(row["is_null"]))
-
-    logits = np.array(logits_list, dtype=np.float64)
-    labels = np.array(labels_list, dtype=np.int64)
+def _calibrate_logits(
+    logits: np.ndarray,
+    labels: np.ndarray,
+    c_hall: float,
+    c_abs: float,
+    n_bins: int,
+) -> dict[str, float]:
     raw_probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
-
     temp = fit_temperature(logits, labels)
     cal_probs = 1.0 / (1.0 + np.exp(-np.clip(logits / temp, -30.0, 30.0)))
-
-    cal_cfg = cfg["calibration"]
-    c_hall = float(cal_cfg["cost_hallucination"])
-    c_abs = float(cal_cfg["cost_false_abstain"])
-    n_bins = int(cfg["evaluation"].get("num_ece_bins", 15))
-
     tau_info = find_bayes_threshold(cal_probs, labels, c_hall, c_abs)
-    # Also compute simple accuracy / QA-proxy score at tau* (abstention F1 already included).
     pred_null = (cal_probs > tau_info["tau_star"]).astype(np.int64)
     val_acc = float(np.mean(pred_null == labels))
-
-    payload = {
-        "checkpoint": str(ckpt_dir.relative_to(ROOT)) if ckpt_dir.is_relative_to(ROOT) else str(ckpt_dir),
-        "val_path": str(val_path.relative_to(ROOT)),
-        "n_val": len(val_rows),
+    return {
         "temperature": round(temp, 6),
         "cost_hallucination": c_hall,
         "cost_false_abstain": c_abs,
@@ -133,6 +102,70 @@ def main() -> None:
         "val_ece_after": compute_ece(cal_probs, labels, n_bins=n_bins),
         "val_brier_before": compute_brier(raw_probs, labels),
         "val_brier_after": compute_brier(cal_probs, labels),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=str, required=True)
+    parser.add_argument("--checkpoint", type=str, default=None)
+    parser.add_argument("--a5_val_preds", type=str, default=None, help="Optional A5 val.jsonl predictions for fair calibration.")
+    args = parser.parse_args()
+
+    cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    ckpt_root = ROOT / cfg["training"]["output_dir"]
+    ckpt_dir = Path(args.checkpoint) if args.checkpoint else ckpt_root / "mini_clairic_a4"
+    val_path = ROOT / cfg["data"]["processed_dir"] / "val.jsonl"
+    out_path = ROOT / cfg["calibration"]["output_path"]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    cal_cfg = cfg["calibration"]
+    c_hall = float(cal_cfg["cost_hallucination"])
+    c_abs = float(cal_cfg["cost_false_abstain"])
+    n_bins = int(cfg["evaluation"].get("num_ece_bins", 15))
+
+    val_rows = [json.loads(line) for line in val_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    labels = np.array([int(r["is_null"]) for r in val_rows], dtype=np.int64)
+
+    print(f"[CALIBRATE] Loading Mini-Clairic from {ckpt_dir} ({len(val_rows)} val samples)...")
+    model = MiniClairic.load_checkpoint(ckpt_dir)
+    model.prepare_for_inference()
+    a4_logits = np.array(
+        [model.score_null_logit(row["chunks"], row["question"]) for row in val_rows],
+        dtype=np.float64,
+    )
+    a4_cal = _calibrate_logits(a4_logits, labels, c_hall, c_abs, n_bins)
+    del model
+
+    models_cal: dict[str, dict[str, float]] = {"A4_mini_clairic": a4_cal}
+
+    deberta_dir = ckpt_root / "deberta_a1"
+    if deberta_dir.exists():
+        from src.models.baselines import A1DebertaBaseline
+
+        print(f"[CALIBRATE] Calibrating A1_deberta from {deberta_dir} on identical val.jsonl...")
+        a1 = A1DebertaBaseline(deberta_dir, max_length=int(cfg["model"].get("deberta_max_length", 384)))
+        a1_logits = np.array(
+            [a1.score_null_logit(row["chunks"], row["question"]) for row in val_rows],
+            dtype=np.float64,
+        )
+        models_cal["A1_deberta"] = _calibrate_logits(a1_logits, labels, c_hall, c_abs, n_bins)
+        del a1
+
+    if args.a5_val_preds and Path(args.a5_val_preds).exists():
+        a5_rows = [json.loads(l) for l in Path(args.a5_val_preds).read_text(encoding="utf-8").splitlines() if l.strip()]
+        p_raw = np.clip(np.array([float(r.get("raw_p_null", r.get("p_null", 0.5))) for r in a5_rows]), 1e-6, 1.0 - 1e-6)
+        a5_y = np.array([int(r["is_null"]) for r in a5_rows], dtype=np.int64)
+        a5_logits = np.log(p_raw / (1.0 - p_raw))
+        models_cal["A5_clairic_reference"] = _calibrate_logits(a5_logits, a5_y, c_hall, c_abs, n_bins)
+
+    # Preserve top-level A4 keys for backward compatibility.
+    payload = {
+        "checkpoint": str(ckpt_dir.relative_to(ROOT)) if ckpt_dir.is_relative_to(ROOT) else str(ckpt_dir),
+        "val_path": str(val_path.relative_to(ROOT)),
+        "n_val": len(val_rows),
+        **a4_cal,
+        "models": models_cal,
     }
 
     out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

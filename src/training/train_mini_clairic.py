@@ -13,13 +13,21 @@ import numpy as np
 import torch
 import yaml
 from torch.utils.data import DataLoader, Dataset
-from transformers import get_cosine_schedule_with_warmup
+from peft import LoraConfig, PeftModel, get_peft_model
+from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.models.mini_clairic import MiniClairic, build_prompt_ids, build_target_text, detect_device
+from src.models.baselines import _format_rag_prompt
+from src.models.mini_clairic import (
+    MiniClairic,
+    build_prompt_ids,
+    build_target_text,
+    detect_device,
+    resolve_dtype,
+)
 
 
 def set_seed(seed: int) -> None:
@@ -98,10 +106,208 @@ def make_collate_fn(pad_token_id: int):
     return collate
 
 
+class SFTNullableDataset(Dataset):
+    """Fair SFT dataset for A3-SFT: identical data, nullable JSON target + chat prompt."""
+
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        tokenizer: Any,
+        max_length: int = 768,
+        max_new_tokens: int = 128,
+    ) -> None:
+        self.items: list[dict[str, Any]] = []
+        eos = tokenizer.eos_token or ""
+        max_prompt = max(256, max_length - max_new_tokens)
+
+        for row in rows:
+            prompt = _format_rag_prompt(
+                row["chunks"], row["question"], tokenizer=tokenizer, allow_null=True
+            )
+            prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)[:max_prompt]
+            if int(row["is_null"]) == 0:
+                target_str = json.dumps(
+                    {"answer": row["answer"], "evidence_span": row["evidence_span"]},
+                    ensure_ascii=False,
+                ) + eos
+            else:
+                target_str = json.dumps({"answer": None, "evidence_span": None}) + eos
+            target_ids = tokenizer.encode(target_str, add_special_tokens=False)[:max_new_tokens]
+            self.items.append(
+                {
+                    "input_ids": prompt_ids + target_ids,
+                    "labels": [-100] * len(prompt_ids) + target_ids,
+                }
+            )
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        return self.items[idx]
+
+
+def make_sft_collate_fn(pad_token_id: int):
+    def collate(batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
+        raw_max_len = max(len(x["input_ids"]) for x in batch)
+        max_len = ((raw_max_len + 63) // 64) * 64
+        input_ids, attention_mask, labels = [], [], []
+        for x in batch:
+            pad_len = max_len - len(x["input_ids"])
+            input_ids.append(x["input_ids"] + [pad_token_id] * pad_len)
+            attention_mask.append([1] * len(x["input_ids"]) + [0] * pad_len)
+            labels.append(x["labels"] + [-100] * pad_len)
+        return {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
+            "labels": torch.tensor(labels, dtype=torch.long),
+        }
+
+    return collate
+
+
+def _train_sft_nullable(
+    cfg: dict[str, Any],
+    train_rows: list[dict[str, Any]],
+    out_dir: Path,
+    resume: bool,
+    save_every_steps: int,
+    drive_ckpt_dir: str | None,
+    device: torch.device,
+) -> None:
+    import shutil
+    import time
+
+    t_cfg = cfg["training"]
+    m_cfg = cfg["model"]
+    state_path = out_dir / "trainer_state.json"
+    dtype = resolve_dtype(t_cfg.get("precision", "bf16"), device)
+    backbone_name = m_cfg["backbone_name"]
+
+    tokenizer = AutoTokenizer.from_pretrained(backbone_name, trust_remote_code=False)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    load_kwargs: dict[str, Any] = {"torch_dtype": dtype, "trust_remote_code": False}
+    if device.type == "mps":
+        load_kwargs["attn_implementation"] = "eager"
+    backbone = AutoModelForCausalLM.from_pretrained(backbone_name, **load_kwargs)
+    gc_on = bool(t_cfg.get("gradient_checkpointing", True))
+    if gc_on and hasattr(backbone, "gradient_checkpointing_enable"):
+        backbone.gradient_checkpointing_enable()
+        if hasattr(backbone.config, "use_cache"):
+            backbone.config.use_cache = False
+
+    if resume and (out_dir / "lora_adapter" / "adapter_config.json").exists():
+        print(f"[TRAIN:sft_nullable] Resuming from {out_dir}...", flush=True)
+        model = PeftModel.from_pretrained(backbone, out_dir / "lora_adapter", is_trainable=True)
+        st = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+        start_epoch = int(st["epoch"]) + 1 if st.get("completed_epoch") else int(st.get("epoch", 1))
+        resume_step = 0 if st.get("completed_epoch") else int(st.get("step", 0))
+    else:
+        print(f"[TRAIN:sft_nullable] Initializing ({backbone_name}, device={device})...", flush=True)
+        lora_cfg = LoraConfig(
+            r=int(m_cfg.get("lora_r", 16)),
+            lora_alpha=int(m_cfg.get("lora_alpha", 32)),
+            lora_dropout=float(m_cfg.get("lora_dropout", 0.05)),
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(backbone, lora_cfg)
+        start_epoch = 1
+        resume_step = 0
+    if gc_on and hasattr(model, "enable_input_require_grads"):
+        model.enable_input_require_grads()
+    model.to(device)
+
+    epochs = int(t_cfg["epochs"])
+    if start_epoch > epochs:
+        print(f"[TRAIN:sft_nullable] Already completed {epochs} epochs in {out_dir}.")
+        return
+
+    dataset = SFTNullableDataset(
+        train_rows,
+        tokenizer,
+        max_length=int(m_cfg.get("max_length", 768)),
+        max_new_tokens=int(m_cfg.get("max_new_tokens", 128)),
+    )
+    bs = int(t_cfg["batch_size"])
+    grad_accum = int(t_cfg.get("grad_accum", 4))
+    loader = DataLoader(
+        dataset,
+        batch_size=bs,
+        shuffle=True,
+        collate_fn=make_sft_collate_fn(int(tokenizer.pad_token_id)),
+    )
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    print(f"[TRAIN:sft_nullable] trainable_params={sum(p.numel() for p in trainable):,}", flush=True)
+    optimizer = torch.optim.AdamW(
+        trainable, lr=float(t_cfg["lr"]), weight_decay=float(t_cfg.get("weight_decay", 0.01))
+    )
+    total_opt_steps = max((len(loader) * epochs) // grad_accum, 1)
+    warmup_steps = int(total_opt_steps * float(t_cfg.get("warmup_ratio", 0.1)))
+    scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_opt_steps)
+
+    def _save_and_sync(ep: int, step: int, completed: bool, mean_loss: float) -> None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(out_dir / "lora_adapter")
+        tokenizer.save_pretrained(out_dir)
+        state_path.write_text(
+            json.dumps({"epoch": ep, "step": step, "completed_epoch": completed, "mean_loss": mean_loss}, indent=2),
+            encoding="utf-8",
+        )
+        if drive_ckpt_dir:
+            dst = Path(drive_ckpt_dir) / out_dir.name
+            dst.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(out_dir, dst, dirs_exist_ok=True)
+            print(f"[TRAIN:sft_nullable] Synced checkpoint to Drive: {dst}", flush=True)
+
+    model.train()
+    for ep in range(start_epoch, epochs + 1):
+        losses: list[float] = []
+        optimizer.zero_grad()
+        t_ep = time.perf_counter()
+        for step, batch in enumerate(loader, start=1):
+            if ep == start_epoch and step <= resume_step:
+                if step % grad_accum == 0:
+                    scheduler.step()
+                continue
+            batch = {k: v.to(device) for k, v in batch.items()}
+            loss_raw = model(**batch).loss
+            loss = loss_raw / grad_accum
+            assert torch.isfinite(loss), f"Non-finite loss at epoch={ep}, step={step}"
+            loss.backward()
+            losses.append(float(loss_raw.item()))
+
+            if step % grad_accum == 0 or step == len(loader):
+                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad()
+            if device.type == "mps" and step % 20 == 0:
+                torch.mps.empty_cache()
+            if step % 25 == 0 or step == len(loader):
+                elapsed = max(time.perf_counter() - t_ep, 1e-3)
+                done_now = step - (resume_step if ep == start_epoch else 0)
+                sec_per_step = elapsed / max(done_now, 1)
+                eta_min = sec_per_step * (len(loader) - step) / 60.0
+                print(
+                    f"[TRAIN:sft_nullable] ep {ep}/{epochs} step {step}/{len(loader)} "
+                    f"loss={float(np.mean(losses[-25:])):.4f} ({sec_per_step:.2f}s/step, ETA={eta_min:.1f}m)",
+                    flush=True,
+                )
+            if save_every_steps > 0 and step % save_every_steps == 0 and step < len(loader):
+                _save_and_sync(ep, step, False, float(np.mean(losses)))
+
+        _save_and_sync(ep, len(loader), True, float(np.mean(losses)))
+        resume_step = 0
+    print(f"[TRAIN:sft_nullable] Done. Saved checkpoint to {out_dir}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=str, required=True)
-    parser.add_argument("--ablation", choices=["none", "mse_head"], default="none")
+    parser.add_argument("--ablation", choices=["none", "mse_head", "sft_nullable"], default="none")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--save_every_steps", type=int, default=500)
     parser.add_argument("--drive_ckpt_dir", type=str, default=None)
@@ -111,13 +317,18 @@ def main() -> None:
     set_seed(int(cfg["seed"]))
     device = detect_device()
 
+    train_path = ROOT / cfg["data"]["processed_dir"] / "train.jsonl"
+    train_rows = [json.loads(l) for l in train_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    if args.ablation == "sft_nullable":
+        out_dir = ROOT / cfg["training"]["output_dir"] / "qwen_a3_sft_nullable"
+        _train_sft_nullable(cfg, train_rows, out_dir, args.resume, args.save_every_steps, args.drive_ckpt_dir, device)
+        return
+
     use_mse = args.ablation == "mse_head"
     subdir = "mini_clairic_a4c_mse" if use_mse else "mini_clairic_a4"
     out_dir = ROOT / cfg["training"]["output_dir"] / subdir
     state_path = out_dir / "trainer_state.json"
-
-    train_path = ROOT / cfg["data"]["processed_dir"] / "train.jsonl"
-    train_rows = [json.loads(l) for l in train_path.read_text(encoding="utf-8").splitlines() if l.strip()]
 
     t_cfg = cfg["training"]
     m_cfg = cfg["model"]

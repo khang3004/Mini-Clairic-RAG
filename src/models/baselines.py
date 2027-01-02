@@ -15,25 +15,59 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoModelForQuestionAnswering, AutoTokenizer
 
 from src.models.mini_clairic import detect_device, ground_evidence_span, resolve_dtype
-from src.models.xgrammar_wrapper import XGrammarJSONConstraint
+from src.models.xgrammar_wrapper import (
+    ANSWER_JSON_SCHEMA,
+    NULLABLE_ANSWER_JSON_SCHEMA,
+    XGrammarJSONConstraint,
+)
 
 JSON_OBJ_RE = re.compile(r"\{.*?\}", re.DOTALL)
 
 
-def _format_rag_prompt(chunks: list[str], question: str) -> str:
-    return (
-        "Answer the question strictly using the provided chunks. "
-        'Respond ONLY with a valid JSON object matching {"answer": string, "evidence_span": string}. '
-        "Keep answer concise and evidence_span to one sentence.\n"
+def _format_rag_prompt(
+    chunks: list[str],
+    question: str,
+    tokenizer: Any | None = None,
+    allow_null: bool = True,
+) -> str:
+    if allow_null:
+        instruction = (
+            "Answer the question strictly using the provided chunks. "
+            'Respond ONLY with a valid JSON object matching {"answer": string|null, "evidence_span": string|null}. '
+            "Keep answer concise and evidence_span to one verbatim sentence. "
+            'If the provided chunks do not contain enough information to answer the question, respond with {"answer": null, "evidence_span": null}.'
+        )
+    else:
+        instruction = (
+            "Answer the question strictly using the provided chunks. "
+            'Respond ONLY with a valid JSON object matching {"answer": string, "evidence_span": string}. '
+            "Keep answer concise and evidence_span to one sentence."
+        )
+    user_msg = (
+        f"{instruction}\n"
+        f"Question: {question}\n"
         f"[Chunk 1]: {chunks[0]}\n"
         f"[Chunk 2]: {chunks[1]}\n"
-        f"[Chunk 3]: {chunks[2]}\n"
-        f"Question: {question}\n"
-        "JSON:"
+        f"[Chunk 3]: {chunks[2]}"
     )
+    if tokenizer is not None and getattr(tokenizer, "chat_template", None):
+        try:
+            return tokenizer.apply_chat_template(
+                [{"role": "user", "content": user_msg}],
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        except TypeError:
+            return tokenizer.apply_chat_template(
+                [{"role": "user", "content": user_msg}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+    return f"{user_msg}\nJSON:"
 
 
-def _parse_json_answer(text: str) -> tuple[str | None, str | None, bool]:
+def _parse_json_answer(text: str, allow_null: bool = True) -> tuple[str | None, str | None, bool]:
     candidates = [text.strip()]
     m = JSON_OBJ_RE.search(text)
     if m:
@@ -41,20 +75,22 @@ def _parse_json_answer(text: str) -> tuple[str | None, str | None, bool]:
     for cand in candidates:
         try:
             obj = json.loads(cand)
-            if (
-                isinstance(obj, dict)
-                and set(obj.keys()) == {"answer", "evidence_span"}
-                and isinstance(obj["answer"], str)
-                and isinstance(obj["evidence_span"], str)
-            ):
-                return obj["answer"], obj["evidence_span"], True
+            if not isinstance(obj, dict) or set(obj.keys()) != {"answer", "evidence_span"}:
+                continue
+            ans, ev = obj["answer"], obj["evidence_span"]
+            if allow_null and ans is None and ev is None:
+                return None, None, True
+            if isinstance(ans, str) and isinstance(ev, str):
+                return ans, ev, True
+            if allow_null and (ans is None or isinstance(ans, str)) and (ev is None or isinstance(ev, str)):
+                return ans, ev, True
         except json.JSONDecodeError:
             continue
     return None, None, False
 
 
 class A1DebertaBaseline:
-    """Fine-tuned DeBERTa-v3 extractive QA scoring all 3 chunks + [CLS] null score."""
+    """Fine-tuned DeBERTa-v3 extractive QA scoring all 3 chunks + min-margin [CLS] null score."""
 
     def __init__(self, ckpt_dir: Path, max_length: int = 384, device: torch.device | None = None) -> None:
         self.device = device if device is not None else detect_device()
@@ -64,10 +100,10 @@ class A1DebertaBaseline:
         self.max_length = max_length
 
     @torch.no_grad()
-    def predict(self, chunks: list[str], question: str) -> dict[str, Any]:
-        t0 = time.perf_counter()
+    def _score_chunks(self, chunks: list[str], question: str) -> tuple[float, str, int]:
+        """Return (min_null_logit, best_answer, best_chunk_idx) across all chunks."""
         best_span_score = -1e9
-        best_null_score = -1e9
+        min_null_diff = 1e9
         best_answer = ""
         best_chunk_idx = 0
 
@@ -88,10 +124,7 @@ class A1DebertaBaseline:
             s_logits = out.start_logits[0].float().cpu()
             e_logits = out.end_logits[0].float().cpu()
             null_score = float((s_logits[0] + e_logits[0]).item())
-            if null_score > best_null_score:
-                best_null_score = null_score
 
-            # Restrict span search to context tokens (seq_ids == 1).
             ctx_idxs = [i for i, sid in enumerate(seq_ids) if sid == 1]
             if not ctx_idxs:
                 continue
@@ -101,6 +134,12 @@ class A1DebertaBaseline:
                 continue
             max_e = max(valid_e, key=lambda i: float(e_logits[i].item()))
             span_score = float((s_logits[max_s] + e_logits[max_e]).item())
+
+            # A query is unanswerable only when EVERY chunk's [CLS] score beats its best span.
+            chunk_null_diff = null_score - span_score
+            if chunk_null_diff < min_null_diff:
+                min_null_diff = chunk_null_diff
+
             if span_score > best_span_score:
                 best_span_score = span_score
                 c_start = offsets[max_s][0]
@@ -108,9 +147,28 @@ class A1DebertaBaseline:
                 best_answer = chunk[c_start:c_end].strip()
                 best_chunk_idx = k
 
-        diff = best_null_score - best_span_score
-        p_null = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, diff))))
-        is_null_pred = p_null > 0.5 or not best_answer
+        if min_null_diff == 1e9:
+            min_null_diff = 30.0
+        return float(min_null_diff), best_answer, best_chunk_idx
+
+    @torch.no_grad()
+    def score_null_logit(self, chunks: list[str], question: str) -> float:
+        z_null, _, _ = self._score_chunks(chunks, question)
+        return z_null
+
+    @torch.no_grad()
+    def predict(
+        self,
+        chunks: list[str],
+        question: str,
+        tau: float = 0.5,
+        temperature: float = 1.0,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        z_null, best_answer, best_chunk_idx = self._score_chunks(chunks, question)
+        raw_p_null = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z_null))))
+        p_null = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z_null / max(temperature, 1e-4)))))
+        is_null_pred = p_null > tau or not best_answer
         answer = None if is_null_pred else best_answer
         evidence = None if is_null_pred else best_answer
         span = ground_evidence_span(chunks, evidence) if evidence else None
@@ -119,6 +177,8 @@ class A1DebertaBaseline:
             "answer": answer,
             "evidence_span": evidence,
             "span": span,
+            "raw_z_null": z_null,
+            "raw_p_null": raw_p_null,
             "p_null": p_null,
             "syntax_valid": True,
             "early_exited": is_null_pred,
@@ -129,12 +189,14 @@ class A1DebertaBaseline:
 
 
 class QwenBaselineBase:
-    """Shared base for A2 (unconstrained) and A3 (naive XGrammar without abstention gate)."""
+    """Shared base for A2 (unconstrained), A3 (naive/strict XGrammar), and A3-SFT (nullable LoRA)."""
 
     def __init__(
         self,
         backbone_name: str,
         use_xgrammar: bool,
+        allow_null: bool = True,
+        adapter_dir: Path | None = None,
         precision: str = "bf16",
         max_new_tokens: int = 128,
         max_prompt_tokens: int = 640,
@@ -142,7 +204,8 @@ class QwenBaselineBase:
     ) -> None:
         self.device = device if device is not None else detect_device()
         self.dtype = resolve_dtype(precision, self.device)
-        self.tokenizer = AutoTokenizer.from_pretrained(backbone_name, trust_remote_code=False)
+        tok_src = adapter_dir if (adapter_dir is not None and (adapter_dir / "tokenizer_config.json").exists()) else backbone_name
+        self.tokenizer = AutoTokenizer.from_pretrained(tok_src, trust_remote_code=False)
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         load_kwargs: dict[str, Any] = {
@@ -151,15 +214,24 @@ class QwenBaselineBase:
         }
         if self.device.type == "mps":
             load_kwargs["attn_implementation"] = "eager"
-        self.model = AutoModelForCausalLM.from_pretrained(backbone_name, **load_kwargs).to(self.device)
+        model = AutoModelForCausalLM.from_pretrained(backbone_name, **load_kwargs)
+        if adapter_dir is not None:
+            from peft import PeftModel
+
+            lora_path = adapter_dir / "lora_adapter" if (adapter_dir / "lora_adapter").exists() else adapter_dir
+            model = PeftModel.from_pretrained(model, lora_path, is_trainable=False)
+            model = model.merge_and_unload()
+        self.model = model.to(self.device)
         self.model.eval()
         self.use_xgrammar = use_xgrammar
+        self.allow_null = allow_null
         self.max_new_tokens = max_new_tokens
         self.max_prompt_tokens = max_prompt_tokens
         out_emb = self.model.get_output_embeddings()
         self.vocab_size = int(out_emb.weight.shape[0]) if out_emb is not None else len(self.tokenizer)
+        schema = NULLABLE_ANSWER_JSON_SCHEMA if allow_null else ANSWER_JSON_SCHEMA
         self._xgr: XGrammarJSONConstraint | None = (
-            XGrammarJSONConstraint(self.tokenizer, vocab_size=self.vocab_size)
+            XGrammarJSONConstraint(self.tokenizer, vocab_size=self.vocab_size, schema=schema)
             if use_xgrammar
             else None
         )
@@ -167,7 +239,7 @@ class QwenBaselineBase:
     @torch.no_grad()
     def predict(self, chunks: list[str], question: str) -> dict[str, Any]:
         t0 = time.perf_counter()
-        prompt = _format_rag_prompt(chunks, question)
+        prompt = _format_rag_prompt(chunks, question, tokenizer=self.tokenizer, allow_null=self.allow_null)
         enc = self.tokenizer(
             prompt,
             truncation=True,
@@ -189,28 +261,31 @@ class QwenBaselineBase:
         else:
             assert self._xgr is not None
             matcher = self._xgr.new_matcher()
+            bitmask = self._xgr.allocate_reusable_bitmask(1)
             out = self.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=True)
             past_kv = out.past_key_values
             next_logits = out.logits[:, -1, :]
             cur_len = int(input_ids.shape[1])
             eos_id = self.tokenizer.eos_token_id
+            step_ids = torch.empty((1, 1), dtype=torch.long, device=self.device)
             new_ids = []
 
             for _ in range(self.max_new_tokens):
                 if matcher.is_terminated():
                     break
-                masked = self._xgr.mask_logits(matcher, next_logits.float())
-                next_tok = int(torch.argmax(F.log_softmax(masked, dim=-1), dim=-1).item())
+                masked = self._xgr.mask_logits_fast(matcher, next_logits.float(), bitmask)
+                next_tok = int(torch.argmax(masked, dim=-1).item())
                 if not matcher.accept_token(next_tok):
-                    raise RuntimeError(f"A3 XGrammar rejected argmax token {next_tok}.")
+                    raise RuntimeError(f"XGrammar rejected argmax token {next_tok}.")
                 new_ids.append(next_tok)
                 if eos_id is not None and next_tok == int(eos_id):
                     break
                 if matcher.is_terminated():
                     break
                 cur_len += 1
+                step_ids[0, 0] = next_tok
                 step_out = self.model(
-                    input_ids=torch.tensor([[next_tok]], dtype=torch.long, device=self.device),
+                    input_ids=step_ids,
                     attention_mask=torch.ones((1, cur_len), dtype=torch.long, device=self.device),
                     past_key_values=past_kv,
                     use_cache=True,
@@ -219,8 +294,8 @@ class QwenBaselineBase:
                 next_logits = step_out.logits[:, -1, :]
 
         raw_text = self.tokenizer.decode(new_ids, skip_special_tokens=True).strip()
-        answer, evidence_span, syntax_valid = _parse_json_answer(raw_text)
-        span = ground_evidence_span(chunks, evidence_span) if syntax_valid else None
+        answer, evidence_span, syntax_valid = _parse_json_answer(raw_text, allow_null=self.allow_null)
+        span = ground_evidence_span(chunks, evidence_span) if (syntax_valid and evidence_span) else None
         return {
             "answer": answer,
             "evidence_span": evidence_span,
@@ -236,12 +311,26 @@ class QwenBaselineBase:
 
 class A2QwenUnconstrained(QwenBaselineBase):
     def __init__(self, backbone_name: str, **kwargs: Any) -> None:
-        super().__init__(backbone_name, use_xgrammar=False, **kwargs)
+        super().__init__(backbone_name, use_xgrammar=False, allow_null=True, **kwargs)
 
 
 class A3QwenXGrammarNaive(QwenBaselineBase):
     def __init__(self, backbone_name: str, **kwargs: Any) -> None:
-        super().__init__(backbone_name, use_xgrammar=True, **kwargs)
+        super().__init__(backbone_name, use_xgrammar=True, allow_null=True, **kwargs)
+
+
+class A3QwenXGrammarStrict(QwenBaselineBase):
+    """Diagnostic non-nullable CFG baseline demonstrating Forced Hallucination when null is disallowed."""
+
+    def __init__(self, backbone_name: str, **kwargs: Any) -> None:
+        super().__init__(backbone_name, use_xgrammar=True, allow_null=False, **kwargs)
+
+
+class A3QwenSFTNullable(QwenBaselineBase):
+    """Fair SFT baseline: identical LoRA trained on same dataset with nullable JSON targets + CFG."""
+
+    def __init__(self, backbone_name: str, adapter_dir: Path, **kwargs: Any) -> None:
+        super().__init__(backbone_name, use_xgrammar=True, allow_null=True, adapter_dir=adapter_dir, **kwargs)
 
 
 class A5ClairicReference:

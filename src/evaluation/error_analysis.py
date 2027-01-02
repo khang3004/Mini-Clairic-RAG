@@ -52,6 +52,7 @@ def export_table1(summary: dict[str, Any], out_path: Path) -> None:
         ("A1\\_deberta", "A1_deberta"),
         ("A2\\_qwen\\_uncon.", "A2_qwen_unconstrained"),
         ("A3\\_qwen\\_xgr.", "A3_qwen_xgrammar_naive"),
+        ("A3\\_sft\\_nullable", "A3_sft_nullable"),
         ("A4\\_mini\\_clairic (4B)", "A4_mini_clairic"),
         ("A5\\_clairic\\_flash (9B)", "A5_clairic_reference"),
     ]
@@ -65,17 +66,20 @@ def export_table1(summary: dict[str, Any], out_path: Path) -> None:
         ("span_grounding_rate", True, True, 1),
         ("ece", False, False, 3),
         ("latency_p50_ms", False, False, 1),
+        ("latency_mean_ms", False, False, 1),
+        ("latency_p95_ms", False, False, 1),
     ]
     formatted = {c[0]: _bold_best(rows, c[0], higher=c[1], pct=c[2], decimals=c[3]) for c in cols}
+    cap_range = "A1--A5" if "A5_clairic_reference" in summary else "A1--A4"
 
     lines = [
-        "\\begin{table}[t]",
+        "\\begin{table*}[t]",
         "\\centering",
-        "\\small",
+        "\\footnotesize",
         "\\setlength{\\tabcolsep}{3.5pt}",
-        "\\begin{tabular}{lcccccccc}",
+        "\\begin{tabular}{lcccccccccc}",
         "\\toprule",
-        "System & EM & F1 & Abs-F1 & Valid\\% & F-Hall\\% & Ground\\% & ECE & p50(ms) \\\\",
+        "System & EM & F1 & Abs-F1 & Valid\\% & F-Hall\\% & Ground\\% & ECE & p50(ms) & Mean(ms) & p95(ms) \\\\",
         "\\midrule",
     ]
     for label, _ in rows:
@@ -85,9 +89,9 @@ def export_table1(summary: dict[str, Any], out_path: Path) -> None:
         [
             "\\bottomrule",
             "\\end{tabular}",
-            "\\caption{Main comparison on frozen test split across A1--A4 (bold = best).}",
+            f"\\caption{{Main comparison on frozen test split across {cap_range} (bold = best).}}",
             "\\label{tab:main_comparison}",
-            "\\end{table}",
+            "\\end{table*}",
         ]
     )
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
