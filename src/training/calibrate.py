@@ -1,4 +1,4 @@
-"""Post-hoc Temperature Scaling (L-BFGS NLL) & Bayes-optimal tau* strictly on val.jsonl."""
+"""Post-hoc Temperature / Platt Scaling (L-BFGS NLL) & Bayes-optimal tau* strictly on val.jsonl."""
 
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ def fit_temperature(logits: np.ndarray, labels: np.ndarray) -> float:
     z = torch.tensor(logits, dtype=torch.float32)
     y = torch.tensor(labels, dtype=torch.float32)
     log_temp = torch.zeros(1, dtype=torch.float32, requires_grad=True)
-
     optimizer = torch.optim.LBFGS([log_temp], lr=0.1, max_iter=100, line_search_fn="strong_wolfe")
 
     def closure() -> torch.Tensor:
@@ -39,6 +38,29 @@ def fit_temperature(logits: np.ndarray, labels: np.ndarray) -> float:
     return float(torch.exp(log_temp).clamp(min=0.05, max=20.0).item())
 
 
+def fit_platt_scaling(logits: np.ndarray, labels: np.ndarray) -> tuple[float, float]:
+    """Fit 2-param Platt scaling (T, bias) minimizing BCEWithLogits((z + bias) / T, y)."""
+    z = torch.tensor(logits, dtype=torch.float32)
+    y = torch.tensor(labels, dtype=torch.float32)
+    log_temp = torch.zeros(1, dtype=torch.float32, requires_grad=True)
+    bias = torch.zeros(1, dtype=torch.float32, requires_grad=True)
+    optimizer = torch.optim.LBFGS([log_temp, bias], lr=0.1, max_iter=100, line_search_fn="strong_wolfe")
+
+    def closure() -> torch.Tensor:
+        optimizer.zero_grad()
+        temp = torch.exp(log_temp).clamp(min=0.05, max=20.0)
+        b = bias.clamp(min=-5.0, max=5.0)
+        loss = F.binary_cross_entropy_with_logits((z + b) / temp, y) + 1e-4 * (b ** 2).sum()
+        loss.backward()
+        return loss
+
+    optimizer.step(closure)
+    return (
+        float(torch.exp(log_temp).clamp(min=0.05, max=20.0).item()),
+        float(bias.clamp(min=-5.0, max=5.0).item()),
+    )
+
+
 def find_bayes_threshold(
     probs: np.ndarray,
     labels: np.ndarray,
@@ -49,7 +71,6 @@ def find_bayes_threshold(
     best_tau = 0.5
     best_risk = float("inf")
     best_abs_f1 = 0.0
-    sweep = []
 
     for tau in np.linspace(0.05, 0.95, 91):
         pred_null = (probs > tau).astype(np.int64)
@@ -64,7 +85,6 @@ def find_bayes_threshold(
         r = tp / (tp + fn) if (tp + fn) > 0 else 0.0
         abs_f1 = 2 * p * r / (p + r) if (p + r) > 0 else 0.0
 
-        sweep.append({"tau": round(float(tau), 4), "risk": risk, "abs_f1": abs_f1})
         if risk < best_risk or (abs(risk - best_risk) < 1e-12 and abs_f1 > best_abs_f1):
             best_risk = risk
             best_tau = float(tau)
@@ -85,15 +105,28 @@ def _calibrate_logits(
     c_hall: float,
     c_abs: float,
     n_bins: int,
-) -> dict[str, float]:
+) -> dict[str, float | str]:
     raw_probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
-    temp = fit_temperature(logits, labels)
-    cal_probs = 1.0 / (1.0 + np.exp(-np.clip(logits / temp, -30.0, 30.0)))
+    t_only = fit_temperature(logits, labels)
+    p_temp = 1.0 / (1.0 + np.exp(-np.clip(logits / t_only, -30.0, 30.0)))
+    brier_temp = compute_brier(p_temp, labels)
+
+    t_platt, b_platt = fit_platt_scaling(logits, labels)
+    p_platt = 1.0 / (1.0 + np.exp(-np.clip((logits + b_platt) / t_platt, -30.0, 30.0)))
+    brier_platt = compute_brier(p_platt, labels)
+
+    if brier_platt + 1e-6 < brier_temp:
+        method, temp, bias, cal_probs = "platt_2param", t_platt, b_platt, p_platt
+    else:
+        method, temp, bias, cal_probs = "temp_1param", t_only, 0.0, p_temp
+
     tau_info = find_bayes_threshold(cal_probs, labels, c_hall, c_abs)
     pred_null = (cal_probs > tau_info["tau_star"]).astype(np.int64)
     val_acc = float(np.mean(pred_null == labels))
     return {
+        "method": method,
         "temperature": round(temp, 6),
+        "bias": round(bias, 6),
         "cost_hallucination": c_hall,
         "cost_false_abstain": c_abs,
         **tau_info,
@@ -123,32 +156,27 @@ def main() -> None:
     c_hall = float(cal_cfg["cost_hallucination"])
     c_abs = float(cal_cfg["cost_false_abstain"])
     n_bins = int(cfg["evaluation"].get("num_ece_bins", 15))
+    eval_bs = int(cfg["evaluation"].get("eval_batch_size", 16))
 
     val_rows = [json.loads(line) for line in val_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     labels = np.array([int(r["is_null"]) for r in val_rows], dtype=np.int64)
 
-    print(f"[CALIBRATE] Loading Mini-Clairic from {ckpt_dir} ({len(val_rows)} val samples)...")
+    print(f"[CALIBRATE] Loading Mini-Clairic from {ckpt_dir} ({len(val_rows)} val samples, bs={eval_bs})...", flush=True)
     model = MiniClairic.load_checkpoint(ckpt_dir)
     model.prepare_for_inference()
-    a4_logits = np.array(
-        [model.score_null_logit(row["chunks"], row["question"]) for row in val_rows],
-        dtype=np.float64,
-    )
+    a4_logits = np.array(model.score_null_logits_batch(val_rows, batch_size=eval_bs), dtype=np.float64)
     a4_cal = _calibrate_logits(a4_logits, labels, c_hall, c_abs, n_bins)
     del model
 
-    models_cal: dict[str, dict[str, float]] = {"A4_mini_clairic": a4_cal}
+    models_cal: dict[str, dict[str, float | str]] = {"A4_mini_clairic": a4_cal}
 
     deberta_dir = ckpt_root / "deberta_a1"
     if deberta_dir.exists():
         from src.models.baselines import A1DebertaBaseline
 
-        print(f"[CALIBRATE] Calibrating A1_deberta from {deberta_dir} on identical val.jsonl...")
+        print(f"[CALIBRATE] Calibrating A1_deberta from {deberta_dir} on val.jsonl (bs={eval_bs})...", flush=True)
         a1 = A1DebertaBaseline(deberta_dir, max_length=int(cfg["model"].get("deberta_max_length", 384)))
-        a1_logits = np.array(
-            [a1.score_null_logit(row["chunks"], row["question"]) for row in val_rows],
-            dtype=np.float64,
-        )
+        a1_logits = np.array(a1.score_null_logits_batch(val_rows, batch_size=eval_bs), dtype=np.float64)
         models_cal["A1_deberta"] = _calibrate_logits(a1_logits, labels, c_hall, c_abs, n_bins)
         del a1
 
@@ -159,7 +187,6 @@ def main() -> None:
         a5_logits = np.log(p_raw / (1.0 - p_raw))
         models_cal["A5_clairic_reference"] = _calibrate_logits(a5_logits, a5_y, c_hall, c_abs, n_bins)
 
-    # Preserve top-level A4 keys for backward compatibility.
     payload = {
         "checkpoint": str(ckpt_dir.relative_to(ROOT)) if ckpt_dir.is_relative_to(ROOT) else str(ckpt_dir),
         "val_path": str(val_path.relative_to(ROOT)),
@@ -169,7 +196,7 @@ def main() -> None:
     }
 
     out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(f"[CALIBRATE] Saved {out_path}:\n{json.dumps(payload, indent=2)}")
+    print(f"[CALIBRATE] Saved {out_path}:\n{json.dumps(payload, indent=2)}", flush=True)
 
 
 if __name__ == "__main__":

@@ -370,3 +370,94 @@ def test_architecture_param_count_exact() -> None:
         num_special=len(SPECIAL_TOKENS),
     )
     assert actual == est, f"Param mismatch: actual={actual} vs est={est}"
+
+
+def test_sliced_lm_head_gradient_parity() -> None:
+    torch.manual_seed(7)
+    model = _make_tiny_mini_clairic()
+    model.eval()  # Disable random Dropout(0.1) inside null_head so both passes are deterministic.
+    chunks = ["Alpha beta gamma.", "Delta epsilon zeta.", "Eta theta iota."]
+    p1, c1, g1 = build_prompt_ids(model.tokenizer, chunks, "First question?")
+    p2, c2, g2 = build_prompt_ids(model.tokenizer, chunks, "A noticeably longer second question about delta?")
+    ans_ids = model.tokenizer.encode('{"answer": "Alpha", "evidence_span": "Alpha beta gamma."}', add_special_tokens=False)
+    pad_id = int(model.tokenizer.pad_token_id)
+
+    seq1 = p1 + ans_ids
+    lbl1 = [-100] * len(p1) + ans_ids
+    seq2 = p2
+    lbl2 = [-100] * len(p2)
+    max_len = max(len(seq1), len(seq2))
+
+    in_ids = torch.tensor([seq1 + [pad_id] * (max_len - len(seq1)), seq2 + [pad_id] * (max_len - len(seq2))], dtype=torch.long)
+    attn = torch.tensor([[1] * len(seq1) + [0] * (max_len - len(seq1)), [1] * len(seq2) + [0] * (max_len - len(seq2))], dtype=torch.long)
+    labels = torch.tensor([lbl1 + [-100] * (max_len - len(lbl1)), lbl2 + [-100] * (max_len - len(lbl2))], dtype=torch.long)
+    is_null = torch.tensor([0, 1], dtype=torch.long)
+    c_scores = torch.tensor([[5.0, 1.2, 0.2], [0.1, 1.8, 0.3]], dtype=torch.float32)
+    c_pos = torch.tensor([c1, c2], dtype=torch.long)
+    g_pos = torch.tensor([g1, g2], dtype=torch.long)
+
+    # Full-logits reference
+    model.zero_grad()
+    out_full = model(in_ids, attn, labels, is_null, c_scores, c_pos, g_pos, use_sliced_lm_head=False)
+    out_full["loss"].backward()
+    grads_full = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    # Sliced lm_head path
+    model.zero_grad()
+    out_sliced = model(in_ids, attn, labels, is_null, c_scores, c_pos, g_pos, use_sliced_lm_head=True)
+    out_sliced["loss"].backward()
+    grads_sliced = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    for k in ("loss", "loss_lm", "loss_null", "loss_hl"):
+        assert torch.allclose(out_full[k], out_sliced[k], atol=1e-5), f"{k} mismatch: {out_full[k]} vs {out_sliced[k]}"
+    assert set(grads_full.keys()) == set(grads_sliced.keys())
+    for n in grads_full:
+        assert torch.allclose(grads_full[n], grads_sliced[n], atol=1e-4), (
+            f"Grad mismatch on {n}: max={(grads_full[n] - grads_sliced[n]).abs().max().item()}"
+        )
+
+
+def test_batched_xgrammar_matches_bs1_greedy() -> None:
+    torch.manual_seed(11)
+    model = _make_tiny_mini_clairic()
+    model.eval()
+    rows = [
+        {"chunks": ["Short chunk one.", "Two.", "Three."], "question": "Q1?"},
+        {"chunks": ["A substantially longer first chunk with extra tokens here.", "Middle chunk text.", "Final chunk."], "question": "What is the longer question?"},
+        {"chunks": ["Tiny.", "Tiny two.", "Tiny three."], "question": "Who?"},
+    ]
+    singles = [
+        model.predict(r["chunks"], r["question"], tau=0.5, temperature=1.0, max_new_tokens=20, disable_early_exit=True)
+        for r in rows
+    ]
+    batched = model.predict_batch_all_variants(
+        rows, temperature=1.0, tau=0.5, bias=0.0, max_new_tokens=20, batch_size=3
+    )["A4b_no_early_exit"]
+
+    for i, (s, b) in enumerate(zip(singles, batched)):
+        assert abs(s["raw_z_null"] - b["raw_z_null"]) < 1e-3, f"row {i} z_null mismatch: {s['raw_z_null']} vs {b['raw_z_null']}"
+        assert s["raw_output"] == b["raw_output"], f"row {i} raw_output mismatch: {s['raw_output']!r} vs {b['raw_output']!r}"
+        assert s["tokens_generated"] == b["tokens_generated"], f"row {i} tok count mismatch"
+        assert b["latency_ms"] is None
+
+
+def test_platt_scaling_recovers_bias_shifted_calibration() -> None:
+    import numpy as np
+    from src.evaluation.metrics import compute_brier, compute_ece
+    from src.training.calibrate import fit_platt_scaling, fit_temperature
+
+    rng = np.random.default_rng(42)
+    z_true = rng.normal(0.0, 2.0, size=1000)
+    p_true = 1.0 / (1.0 + np.exp(-z_true))
+    y = rng.binomial(1, p_true)
+    # Apply systematic bias shift + overconfidence
+    z_shifted = 1.8 * z_true + 1.5
+
+    t_only = fit_temperature(z_shifted, y)
+    p_t = 1.0 / (1.0 + np.exp(-np.clip(z_shifted / t_only, -30.0, 30.0)))
+
+    t_platt, b_platt = fit_platt_scaling(z_shifted, y)
+    p_platt = 1.0 / (1.0 + np.exp(-np.clip((z_shifted + b_platt) / t_platt, -30.0, 30.0)))
+
+    assert compute_brier(p_platt, y) < compute_brier(p_t, y) - 0.01
+    assert compute_ece(p_platt, y) < compute_ece(p_t, y) - 0.05
