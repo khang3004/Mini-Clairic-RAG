@@ -190,8 +190,20 @@ def plot_hallucination_latency_pareto(
     taus = np.linspace(0.05, 0.95, 37)
     y_null = np.array([int(r["is_null"]) for r in cal_preds], dtype=np.int64)
     probs = np.array([float(r.get("p_null", 0.5)) for r in cal_preds], dtype=np.float64)
-    prefill_ms = np.array([float(r.get("prefill_ms", r.get("latency_ms", 0.0) * 0.35)) for r in cal_preds])
-    full_ms = np.array([float(r.get("full_latency_ms", r.get("latency_ms", 0.0))) for r in cal_preds])
+    # Use only authentically bs=1 timed rows for the latency curve (batched rows have latency_ms=None).
+    timed = [
+        r for r in cal_preds
+        if r.get("prefill_ms") is not None and r.get("full_latency_ms") is not None
+    ]
+    if not timed:
+        timed = [r for r in cal_preds if r.get("latency_ms") is not None]
+    y_lat_probs = np.array([float(r.get("p_null", 0.5)) for r in timed], dtype=np.float64)
+    prefill_ms = np.array(
+        [float(r["prefill_ms"]) if r.get("prefill_ms") is not None else float(r["latency_ms"]) * 0.35 for r in timed]
+    )
+    full_ms = np.array(
+        [float(r["full_latency_ms"]) if r.get("full_latency_ms") is not None else float(r["latency_ms"]) for r in timed]
+    )
 
     hall_rates, recalls, lats = [], [], []
     for t in taus:
@@ -199,8 +211,11 @@ def plot_hallucination_latency_pareto(
         null_mask = y_null == 1
         hall_rates.append(float(np.mean(pred_null[null_mask] == 0)) * 100 if np.any(null_mask) else 0.0)
         recalls.append(float(np.mean(pred_null[null_mask] == 1)) * 100 if np.any(null_mask) else 0.0)
-        est_lat = np.where(pred_null == 1, prefill_ms, np.maximum(full_ms, prefill_ms))
-        lats.append(float(np.mean(est_lat)))
+        if len(timed) > 0:
+            est_lat = np.where((y_lat_probs > t), prefill_ms, np.maximum(full_ms, prefill_ms))
+            lats.append(float(np.mean(est_lat)))
+        else:
+            lats.append(0.0)
 
     fig, ax1 = plt.subplots(figsize=(5.4, 4.0))
     ax1.plot(taus, hall_rates, color="#d95f02", linewidth=2.0, label="Forced Hallucination (%)")

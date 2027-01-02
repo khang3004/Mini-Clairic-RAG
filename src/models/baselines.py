@@ -157,17 +157,61 @@ class A1DebertaBaseline:
         return z_null
 
     @torch.no_grad()
+    def score_null_logits_batch(self, rows: list[dict[str, Any]], batch_size: int = 16) -> list[float]:
+        """Batched scoring of 3 chunks per query returning min-margin [CLS] null logits."""
+        if not rows:
+            return []
+        z_out: list[float] = []
+        for start in range(0, len(rows), batch_size):
+            batch = rows[start : start + batch_size]
+            questions = [r["question"] for r in batch for _ in range(3)]
+            chunks = [c for r in batch for c in r["chunks"]]
+            enc = self.tokenizer(
+                questions,
+                chunks,
+                truncation="only_second",
+                max_length=self.max_length,
+                padding=True,
+                return_tensors="pt",
+            )
+            inputs = {k: v.to(self.device) for k, v in enc.items()}
+            out = self.model(**inputs)
+            s_all = out.start_logits.float().cpu()
+            e_all = out.end_logits.float().cpu()
+            for bi in range(len(batch)):
+                min_diff = 1e9
+                for k in range(3):
+                    idx = bi * 3 + k
+                    seq_ids = enc.sequence_ids(idx)
+                    ctx_idxs = [i for i, sid in enumerate(seq_ids) if sid == 1]
+                    if not ctx_idxs:
+                        continue
+                    s_l, e_l = s_all[idx], e_all[idx]
+                    null_score = float((s_l[0] + e_l[0]).item())
+                    max_s = max(ctx_idxs, key=lambda i: float(s_l[i].item()))
+                    valid_e = [i for i in ctx_idxs if max_s <= i <= min(max_s + 30, ctx_idxs[-1])]
+                    if not valid_e:
+                        continue
+                    max_e = max(valid_e, key=lambda i: float(e_l[i].item()))
+                    diff = null_score - float((s_l[max_s] + e_l[max_e]).item())
+                    if diff < min_diff:
+                        min_diff = diff
+                z_out.append(30.0 if min_diff == 1e9 else float(min_diff))
+        return z_out
+
+    @torch.no_grad()
     def predict(
         self,
         chunks: list[str],
         question: str,
         tau: float = 0.5,
         temperature: float = 1.0,
+        bias: float = 0.0,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         z_null, best_answer, best_chunk_idx = self._score_chunks(chunks, question)
         raw_p_null = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z_null))))
-        p_null = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z_null / max(temperature, 1e-4)))))
+        p_null = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, (z_null + bias) / max(temperature, 1e-4)))))
         is_null_pred = p_null > tau or not best_answer
         answer = None if is_null_pred else best_answer
         evidence = None if is_null_pred else best_answer
@@ -186,6 +230,87 @@ class A1DebertaBaseline:
             "latency_ms": (time.perf_counter() - t0) * 1000.0,
             "gold_pred_chunk": best_chunk_idx,
         }
+
+    @torch.no_grad()
+    def predict_batch(
+        self,
+        rows: list[dict[str, Any]],
+        tau: float = 0.5,
+        temperature: float = 1.0,
+        bias: float = 0.0,
+        batch_size: int = 16,
+    ) -> list[dict[str, Any]]:
+        """Batched extractive QA inference over all rows (latency_ms left None for bs=1 profiler)."""
+        results: list[dict[str, Any]] = []
+        for start in range(0, len(rows), batch_size):
+            batch = rows[start : start + batch_size]
+            questions = [r["question"] for r in batch for _ in range(3)]
+            chunks = [c for r in batch for c in r["chunks"]]
+            enc = self.tokenizer(
+                questions,
+                chunks,
+                truncation="only_second",
+                max_length=self.max_length,
+                padding=True,
+                return_offsets_mapping=True,
+                return_tensors="pt",
+            )
+            offsets_all = enc.pop("offset_mapping").tolist()
+            inputs = {k: v.to(self.device) for k, v in enc.items()}
+            out = self.model(**inputs)
+            s_all = out.start_logits.float().cpu()
+            e_all = out.end_logits.float().cpu()
+
+            for bi, row in enumerate(batch):
+                best_span_score = -1e9
+                min_diff = 1e9
+                best_answer = ""
+                best_chunk_idx = 0
+                for k in range(3):
+                    idx = bi * 3 + k
+                    seq_ids = enc.sequence_ids(idx)
+                    ctx_idxs = [i for i, sid in enumerate(seq_ids) if sid == 1]
+                    if not ctx_idxs:
+                        continue
+                    s_l, e_l = s_all[idx], e_all[idx]
+                    null_score = float((s_l[0] + e_l[0]).item())
+                    max_s = max(ctx_idxs, key=lambda i: float(s_l[i].item()))
+                    valid_e = [i for i in ctx_idxs if max_s <= i <= min(max_s + 30, ctx_idxs[-1])]
+                    if not valid_e:
+                        continue
+                    max_e = max(valid_e, key=lambda i: float(e_l[i].item()))
+                    span_score = float((s_l[max_s] + e_l[max_e]).item())
+                    diff = null_score - span_score
+                    if diff < min_diff:
+                        min_diff = diff
+                    if span_score > best_span_score:
+                        best_span_score = span_score
+                        cs, ce = offsets_all[idx][max_s][0], offsets_all[idx][max_e][1]
+                        best_answer = row["chunks"][k][cs:ce].strip()
+                        best_chunk_idx = k
+
+                z_null = 30.0 if min_diff == 1e9 else float(min_diff)
+                raw_p_null = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z_null))))
+                p_null = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, (z_null + bias) / max(temperature, 1e-4)))))
+                is_null_pred = p_null > tau or not best_answer
+                ans = None if is_null_pred else best_answer
+                ev = None if is_null_pred else best_answer
+                results.append(
+                    {
+                        "answer": ans,
+                        "evidence_span": ev,
+                        "span": ground_evidence_span(row["chunks"], ev) if ev else None,
+                        "raw_z_null": z_null,
+                        "raw_p_null": raw_p_null,
+                        "p_null": p_null,
+                        "syntax_valid": True,
+                        "early_exited": is_null_pred,
+                        "tokens_generated": 0,
+                        "latency_ms": None,
+                        "gold_pred_chunk": best_chunk_idx,
+                    }
+                )
+        return results
 
 
 class QwenBaselineBase:
@@ -307,6 +432,127 @@ class QwenBaselineBase:
             "latency_ms": (time.perf_counter() - t0) * 1000.0,
             "raw_output": raw_text,
         }
+
+    @torch.no_grad()
+    def predict_batch(
+        self,
+        rows: list[dict[str, Any]],
+        batch_size: int = 16,
+        max_new_tokens: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Batched left-padded inference for A2, A3, and A3-SFT (latency_ms=None; profiled separately at bs=1)."""
+        n = len(rows)
+        if n == 0:
+            return []
+        cap = int(max_new_tokens if max_new_tokens is not None else self.max_new_tokens)
+        pad_id = int(self.tokenizer.pad_token_id)
+        eos_id = self.tokenizer.eos_token_id
+        tokenized = [
+            self.tokenizer.encode(
+                _format_rag_prompt(r["chunks"], r["question"], tokenizer=self.tokenizer, allow_null=self.allow_null),
+                add_special_tokens=False,
+            )[: self.max_prompt_tokens]
+            for r in rows
+        ]
+        order = sorted(range(n), key=lambda i: len(tokenized[i]), reverse=True)
+        out_recs: list[dict[str, Any] | None] = [None] * n
+
+        for start in range(0, n, batch_size):
+            idxs = order[start : start + batch_size]
+            bsz = len(idxs)
+            max_len = max(len(tokenized[i]) for i in idxs)
+            input_ids, attn_mask = [], []
+            for i in idxs:
+                ids = tokenized[i]
+                pad_len = max_len - len(ids)
+                input_ids.append([pad_id] * pad_len + ids)
+                attn_mask.append([0] * pad_len + [1] * len(ids))
+            in_t = torch.tensor(input_ids, dtype=torch.long, device=self.device)
+            mask_t = torch.tensor(attn_mask, dtype=torch.long, device=self.device)
+
+            if not self.use_xgrammar:
+                gen = self.model.generate(
+                    input_ids=in_t,
+                    attention_mask=mask_t,
+                    max_new_tokens=cap,
+                    do_sample=False,
+                    pad_token_id=pad_id,
+                    eos_token_id=eos_id,
+                )
+                gen_seqs = gen[:, in_t.shape[1] :].cpu().tolist()
+                batch_ids: list[list[int]] = []
+                for seq in gen_seqs:
+                    trimmed = []
+                    for tok in seq:
+                        trimmed.append(int(tok))
+                        if eos_id is not None and int(tok) == int(eos_id):
+                            break
+                    batch_ids.append(trimmed)
+            else:
+                assert self._xgr is not None
+                pos_t = (mask_t.cumsum(dim=-1) - 1).clamp_min(0)
+                prefill = self.model(input_ids=in_t, attention_mask=mask_t, position_ids=pos_t, use_cache=True)
+                past_kv = prefill.past_key_values
+                next_logits = prefill.logits[:, -1, :]
+                matchers = [self._xgr.new_matcher() for _ in range(bsz)]
+                bitmask = self._xgr.allocate_reusable_bitmask(bsz)
+                active = [True] * bsz
+                batch_ids = [[] for _ in range(bsz)]
+                cur_mask = mask_t
+
+                for _ in range(cap):
+                    if not any(active):
+                        break
+                    self._xgr.xgr.reset_token_bitmask(bitmask)
+                    for j in range(bsz):
+                        if active[j] and not matchers[j].is_terminated():
+                            matchers[j].fill_next_token_bitmask(bitmask, j)
+                    masked = self._xgr.apply_bitmask(next_logits.float(), bitmask)
+                    for j in range(bsz):
+                        if not active[j]:
+                            masked[j].fill_(-1e9)
+                            masked[j, pad_id] = 0.0
+                    next_tok_t = torch.argmax(masked, dim=-1)
+                    tok_cpu = next_tok_t.cpu().tolist()
+                    for j in range(bsz):
+                        if not active[j]:
+                            continue
+                        tok = int(tok_cpu[j])
+                        if not matchers[j].accept_token(tok):
+                            raise RuntimeError(f"Batched XGrammar rejected token {tok} at batch index {j}.")
+                        batch_ids[j].append(tok)
+                        if (eos_id is not None and tok == int(eos_id)) or matchers[j].is_terminated():
+                            active[j] = False
+                    if not any(active):
+                        break
+                    cur_mask = torch.cat([cur_mask, torch.ones((bsz, 1), dtype=torch.long, device=self.device)], dim=-1)
+                    step_pos = (cur_mask.sum(dim=-1, keepdim=True) - 1).clamp_min(0)
+                    step_out = self.model(
+                        input_ids=next_tok_t.unsqueeze(1),
+                        attention_mask=cur_mask,
+                        position_ids=step_pos,
+                        past_key_values=past_kv,
+                        use_cache=True,
+                    )
+                    past_kv = step_out.past_key_values
+                    next_logits = step_out.logits[:, -1, :]
+
+            for j, orig_idx in enumerate(idxs):
+                raw_text = self.tokenizer.decode(batch_ids[j], skip_special_tokens=True).strip()
+                ans, ev, valid = _parse_json_answer(raw_text, allow_null=self.allow_null)
+                span = ground_evidence_span(rows[orig_idx]["chunks"], ev) if (valid and ev) else None
+                out_recs[orig_idx] = {
+                    "answer": ans,
+                    "evidence_span": ev,
+                    "span": span,
+                    "p_null": None,
+                    "syntax_valid": valid,
+                    "early_exited": False,
+                    "tokens_generated": len(batch_ids[j]),
+                    "latency_ms": None,
+                    "raw_output": raw_text,
+                }
+        return [x for x in out_recs if x is not None]
 
 
 class A2QwenUnconstrained(QwenBaselineBase):

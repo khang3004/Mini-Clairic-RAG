@@ -167,7 +167,10 @@ def evaluate_predictions(
             ece = None
             brier = None
 
-        latencies = np.array([float(r.get("latency_ms", 0.0)) for r in rows], dtype=np.float64)
+        latencies = np.array(
+            [float(r["latency_ms"]) for r in rows if r.get("latency_ms") is not None],
+            dtype=np.float64,
+        )
         tokens = np.array([float(r.get("tokens_generated", 0.0)) for r in rows], dtype=np.float64)
         early_exit_rate = float(np.mean([float(bool(r.get("early_exited", False))) for r in rows]))
 
@@ -216,9 +219,10 @@ def evaluate_predictions(
             "ndcg_at_3": ndcg3,
             "coverage_80": coverage_80,
             "early_exit_rate": early_exit_rate,
-            "latency_p50_ms": float(np.percentile(latencies, 50)),
-            "latency_mean_ms": float(np.mean(latencies)),
-            "latency_p95_ms": float(np.percentile(latencies, 95)),
+            "latency_p50_ms": float(np.percentile(latencies, 50)) if len(latencies) > 0 else None,
+            "latency_mean_ms": float(np.mean(latencies)) if len(latencies) > 0 else None,
+            "latency_p95_ms": float(np.percentile(latencies, 95)) if len(latencies) > 0 else None,
+            "n_latency_timed": int(len(latencies)),
             "mean_generated_tokens": mean_toks,
             "pct_decode_tokens_saved": pct_saved,
         }
