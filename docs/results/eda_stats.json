@@ -1,0 +1,51 @@
+{
+  "seed": 42,
+  "dataset": "rajpurkar/squad_v2",
+  "dense_model": "BAAI/bge-small-en-v1.5",
+  "splits": {
+    "train": {
+      "n_samples": 20000,
+      "n_articles": 397,
+      "n_corpus_chunks": 16896,
+      "buckets": {
+        "positive": 10000,
+        "retrieval_miss": 4000,
+        "unanswerable_semantic": 6000
+      },
+      "mean_chunk_words": 121.25,
+      "max_chunk_words": 653,
+      "output_path": "data/processed/train.jsonl"
+    },
+    "val": {
+      "n_samples": 2500,
+      "n_articles": 45,
+      "n_corpus_chunks": 2133,
+      "buckets": {
+        "unanswerable_semantic": 750,
+        "positive": 1250,
+        "retrieval_miss": 500
+      },
+      "mean_chunk_words": 123.49,
+      "max_chunk_words": 445,
+      "output_path": "data/processed/val.jsonl"
+    },
+    "test": {
+      "n_samples": 2500,
+      "n_articles": 35,
+      "n_corpus_chunks": 1204,
+      "buckets": {
+        "positive": 1250,
+        "unanswerable_semantic": 750,
+        "retrieval_miss": 500
+      },
+      "mean_chunk_words": 130.63,
+      "max_chunk_words": 629,
+      "output_path": "data/processed/test.jsonl"
+    }
+  },
+  "leakage_checks": {
+    "train_val_title_overlap": 0,
+    "train_test_title_overlap": 0,
+    "val_test_title_overlap": 0
+  }
+}
