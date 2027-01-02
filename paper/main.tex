@@ -174,7 +174,7 @@ Four concrete limitations qualify our frozen v1 benchmark numbers:
   \setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
   \item \textbf{Baseline Fairness (v1 vs.\ v2):} Frozen v1 A2/A3 lacked \texttt{apply\_chat\_template} and nullable schemas; A1 used uncalibrated \texttt{max} null diff at fixed $\tau{=}0.5$; A5 was not calibrated on \texttt{val.jsonl}. Thus v1 A2/A3 measure \emph{non-null CFG risk}, not an SFT ceiling. The v2 codebase adds nullable chat prompts, \texttt{A3-SFT} LoRA (20k), and val-calibrated \texttt{min}-margin A1.
   \item \textbf{Causal Chunk-Grading Blind Spot:} v1 placed \texttt{[CHUNK\_1..3\_END]} before \texttt{[QUESTION]}, blocking causal attention from chunks to the query ($\rho{=}\aFourRho$). Moving \texttt{[QUESTION]} first is implemented and gradient-tested in v2.
-  \item \textbf{Tail Decode Latency:} Unmerged LoRA and per-step bitmask alloc kept v1 p95 at \aFourPNineFive\,ms despite \aFourPFifty\,ms p50. v2 \texttt{prepare\_for\_inference()} merges LoRA, keeps the zero-decode-cost $\Delta E$ hook for tied-\texttt{lm\_head} equivalence, and reuses one bitmask (pending v2 L4 rerun).
+  \item \textbf{Tail Decode Latency:} Unmerged LoRA and per-step bitmask alloc kept v1 p95 at \aFourPNineFive\,ms despite \aFourPFifty\,ms p50. v2 adds sliced-\texttt{lm\_head} training, length-bucketed batching, batched evaluation separated from \texttt{bs=1} synchronized latency profiling, Platt calibration, and A5 val calibration (pending v2 L4 rerun).
   \item \textbf{Domain \& Ablation Scope:} English Wikipedia (SQuAD~2.0, top-3, \edaTestMeanWords{} words/chunk); cross-domain shift \citep{kamath-etal-2020-selective} and 20k A4c MSE-head (smoke-verified only) remain future runs.
 \end{enumerate}
 

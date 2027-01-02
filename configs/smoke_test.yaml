@@ -31,6 +31,7 @@ model:
   max_length: 512
   deberta_max_length: 384
   max_new_tokens: 384
+  a2_max_new_tokens: 128
 
 training:
   epochs: 1
@@ -57,3 +58,5 @@ evaluation:
   results_dir: results
   n_bootstrap: 200
   num_ece_bins: 15
+  eval_batch_size: 8
+  latency_samples: 16
